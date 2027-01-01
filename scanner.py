@@ -40,24 +40,31 @@ HEADERS = {
 RSS_FEEDS: list[tuple[str, str]] = [
     ("Bloomberg HT", "https://www.bloomberght.com/rss"),
     ("CNBC-e", "https://www.cnbce.com/rss"),
+    ("Ekonomim", "https://www.ekonomim.com/rss"),
+    ("Dünya", "https://www.dunya.com/rss"),
     ("Investing TR Ekonomi", "https://tr.investing.com/rss/news_14.rss"),
     ("Investing TR Borsa", "https://tr.investing.com/rss/news_25.rss"),
     ("Investing TR Emtia", "https://tr.investing.com/rss/news_11.rss"),
+    ("Investing TR Döviz", "https://tr.investing.com/rss/news_1.rss"),
+    (
+        "Tüm Aracı Kurum Bültenleri & Hedef Fiyatlar",
+        'https://news.google.com/rss/search?q=("hedef+fiyat"+OR+"model+portföy"+OR+"araştırma+bülteni"+OR+"endeks+üstü"+OR+"günlük+bülten")+BIST+when:1d&hl=tr&gl=TR&ceid=TR:tr',
+    ),
+    (
+        "KAP / Şirket & Riskli İşlem / SPK Tedbir",
+        'https://news.google.com/rss/search?q=(KAP+OR+"geri+alım"+OR+"pay+satışı"+OR+VBTS+OR+"brüt+takas"+OR+"SPK+bülteni"+OR+"idari+para+cezası")+borsa+when:1d&hl=tr&gl=TR&ceid=TR:tr',
+    ),
     (
         "VİOP / BIST 30 Vadeli",
         'https://news.google.com/rss/search?q=("VİOP"+OR+"BIST+30+vadeli"+OR+"akşam+seansı"+OR+"devre+kesici")+borsa+when:1d&hl=tr&gl=TR&ceid=TR:tr',
     ),
     (
-        "ForInvest",
-        "https://news.google.com/rss/search?q=site:foreks.com+when:1d&hl=tr&gl=TR&ceid=TR:tr",
+        "Yerli Ekonomist & Uzman Yorumları",
+        'https://news.google.com/rss/search?q=(ekonomist+OR+başekonomist+OR+stratejist+OR+analist)+(borsa+OR+altın+OR+dolar+OR+enflasyon+OR+faiz+OR+TCMB)+when:1d&hl=tr&gl=TR&ceid=TR:tr',
     ),
     (
-        "KAP / Hedef Fiyat / Geri Alım",
-        'https://news.google.com/rss/search?q=(KAP+OR+"hedef+fiyat"+OR+"geri+alım"+OR+"aracı+kurum"+OR+VİOP)+BIST+when:1d&hl=tr&gl=TR&ceid=TR:tr',
-    ),
-    (
-        "Matriks / Finnet / Resmi Kurumlar",
-        'https://news.google.com/rss/search?q=(site:matriksdata.com+OR+site:finnet2000.com+OR+"Resmi+Gazete"+OR+TCMB+OR+SPK+OR+BDDK)+(faiz+OR+vergi+OR+borsa+OR+enflasyon+OR+rezerv)+when:1d&hl=tr&gl=TR&ceid=TR:tr',
+        "ForInvest / Matriks / Finnet / Resmî Kurumlar",
+        'https://news.google.com/rss/search?q=(site:foreks.com+OR+site:matriksdata.com+OR+site:finnet2000.com+OR+"Resmi+Gazete"+OR+TCMB+OR+BDDK+OR+TÜİK)+(faiz+OR+vergi+OR+borsa+OR+enflasyon+OR+rezerv)+when:1d&hl=tr&gl=TR&ceid=TR:tr',
     ),
     (
         "CNBC Markets",
@@ -66,10 +73,11 @@ RSS_FEEDS: list[tuple[str, str]] = [
     ("Investing Global Markets", "https://www.investing.com/rss/news_25.rss"),
     ("Investing Global Economy", "https://www.investing.com/rss/news_14.rss"),
     ("Investing Global Emtia", "https://www.investing.com/rss/news_11.rss"),
+    ("Investing Global Döviz", "https://www.investing.com/rss/news_1.rss"),
     ("Investing Global Kripto", "https://www.investing.com/rss/news_301.rss"),
     (
-        "Küresel Bankalar & Ekonomistler",
-        'https://news.google.com/rss/search?q=(Reuters+OR+Bloomberg+OR+"Goldman+Sachs"+OR+"JPMorgan"+OR+"Morgan+Stanley"+OR+"Barclays"+OR+"The+Economist")+(Fed+OR+gold+OR+silver+OR+oil+OR+copper+OR+"S%26P+500"+OR+Nasdaq+OR+Bitcoin)+when:1d&hl=en-US&gl=US&ceid=US:en',
+        "Küresel Bankalar, Ekonomistler & Emtia Uzmanları",
+        'https://news.google.com/rss/search?q=(Reuters+OR+Bloomberg+OR+"Financial+Times"+OR+WSJ+OR+"The+Economist"+OR+"Goldman+Sachs"+OR+JPMorgan+OR+"Morgan+Stanley"+OR+BofA+OR+Citi+OR+UBS+OR+Barclays+OR+HSBC+OR+ING+OR+economist+OR+strategist)+(Fed+OR+gold+OR+silver+OR+oil+OR+copper+OR+dollar+OR+"S%26P+500"+OR+Nasdaq+OR+Bitcoin)+when:1d&hl=en-US&gl=US&ceid=US:en',
     ),
 ]
 
@@ -78,6 +86,7 @@ PRIORITY_KEYWORDS = [
     "geri alım",
     "geri alim",
     "hedef fiyat",
+    "model portföy",
     "aracı kurum",
     "bilanço",
     "sözleşme",
@@ -87,6 +96,9 @@ PRIORITY_KEYWORDS = [
     "bedelli",
     "yapılandırma",
     "ortak",
+    "pay satışı",
+    "vbts",
+    "brüt takas",
     "tcmb",
     "merkez bankası",
     "enflasyon",
@@ -99,6 +111,9 @@ PRIORITY_KEYWORDS = [
     "ötv",
     "rezerv",
     "yabancı",
+    "ekonomist",
+    "başekonomist",
+    "stratejist",
     "viop",
     "vıop",
     "akşam seansı",
@@ -106,6 +121,10 @@ PRIORITY_KEYWORDS = [
     "bist 100",
     "bist 30",
     "bist",
+    "dolar/tl",
+    "euro/tl",
+    "döviz",
+    "dxy",
     "fed",
     "faiz",
     "pce",
@@ -113,6 +132,7 @@ PRIORITY_KEYWORDS = [
     "altın",
     "gümüş",
     "bakır",
+    "platin",
     "petrol",
     "brent",
     "bitcoin",
@@ -120,6 +140,7 @@ PRIORITY_KEYWORDS = [
     "silver",
     "copper",
     "oil",
+    "dollar",
     "treasury",
     "inflation",
     "goldman",
@@ -128,8 +149,12 @@ PRIORITY_KEYWORDS = [
     "barclays",
     "ubs",
     "bofa",
+    "citi",
+    "hsbc",
+    "deutsche",
     "el-erian",
     "economist",
+    "strategist",
     "nvidia",
     "micron",
     "apple",
@@ -153,6 +178,13 @@ NOISE_KEYWORDS = [
     "dolar ne kadar oldu",
     "euro kaç tl",
     "gram altın ne kadar",
+    "tavan serisi",
+    "tavan tavan",
+    "uçacak hisseler",
+    "zengin edecek hisse",
+    "patlayacak hisse",
+    "borsa tüyosu",
+    "yakın izleme pazarı",
 ]
 
 
@@ -335,12 +367,16 @@ def fetch_all_items() -> list[dict[str, str]]:
 DIRECT_BODY_SOURCES = {
     "Bloomberg HT",
     "CNBC-e",
+    "Ekonomim",
+    "Dünya",
     "Investing TR Ekonomi",
     "Investing TR Borsa",
     "Investing TR Emtia",
+    "Investing TR Döviz",
     "Investing Global Markets",
     "Investing Global Economy",
     "Investing Global Emtia",
+    "Investing Global Döviz",
     "Investing Global Kripto",
     "CNBC Markets",
 }
@@ -1140,8 +1176,11 @@ def main() -> int:
         should_post = bool(result.get("paylasilsin_mi"))
         importance = int(result.get("onem_puani") or 0)
         draft = (result.get("x_gonderisi") or "").strip()
-        durum = result.get("durum", "")
+        durum = str(result.get("durum", "")).strip()
         print(f"  -> Sonuç: durum={durum}, puan={importance}, paylaş={should_post}")
+
+        if durum == "SPEK_RISKLI_HISSE":
+            continue
 
         if should_post and importance >= min_score and draft:
             header = (
