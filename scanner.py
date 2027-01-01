@@ -349,14 +349,13 @@ PREFERRED_GEMINI_MODELS = [
     "gemini-3.6-flash",
     "gemini-3.5-flash",
     "gemini-3.8-flash",
-    "gemini-flash-latest",
     "gemini-3.7-flash",
-    "gemini-3.0-flash",
-    "gemini-2.5-flash",
-    "gemini-2.0-flash",
+    "gemini-flash-latest",
+    "gemini-3.6-pro",
+    "gemini-3.5-pro",
+    "gemini-pro-latest",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
-    "gemini-2.5-flash-lite",
 ]
 
 EXCLUDED_MODEL_TOKENS = (
@@ -370,6 +369,8 @@ EXCLUDED_MODEL_TOKENS = (
     "computer",
     "robotics",
     "aqa",
+    "gemini-2.",
+    "gemini-1.",
 )
 
 URL_REGEX = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
@@ -422,7 +423,7 @@ def local_priority_score(item: dict[str, str]) -> int:
 
 
 def discover_gemini_models(api_key: str) -> list[str]:
-    """Queries Gemini ListModels once to pick currently active text Flash models."""
+    """Queries Gemini ListModels once to pick currently active text models (Full Flash -> Pro -> Lite)."""
     url = "https://generativelanguage.googleapis.com/v1beta/models"
     try:
         resp = requests.get(
@@ -433,7 +434,7 @@ def discover_gemini_models(api_key: str) -> list[str]:
         )
         if resp.status_code != 200:
             print(f"[Gemini ListModels HTTP {resp.status_code}] {resp.text[:250]}")
-            return PREFERRED_GEMINI_MODELS[:6]
+            return PREFERRED_GEMINI_MODELS[:]
 
         available: set[str] = set()
         for m in resp.json().get("models", []):
@@ -450,31 +451,20 @@ def discover_gemini_models(api_key: str) -> list[str]:
                 m
                 for m in available
                 if m not in ordered
-                and "flash" in m.lower()
+                and "gemini" in m.lower()
+                and ("flash" in m.lower() or "pro" in m.lower())
                 and not any(tok in m.lower() for tok in EXCLUDED_MODEL_TOKENS)
             ),
             reverse=True,
         )
         ordered.extend(extras)
 
-        if not ordered:
-            fallback = sorted(
-                (
-                    m
-                    for m in available
-                    if "gemini" in m.lower()
-                    and not any(tok in m.lower() for tok in EXCLUDED_MODEL_TOKENS)
-                ),
-                reverse=True,
-            )
-            ordered.extend(fallback)
-
-        selected = ordered[:6] if ordered else PREFERRED_GEMINI_MODELS[:6]
+        selected = ordered[:10] if ordered else PREFERRED_GEMINI_MODELS[:]
         print(f"Aktif Gemini model adayları: {selected}")
         return selected
     except Exception as exc:
         print(f"[Gemini ListModels error] {exc}")
-        return PREFERRED_GEMINI_MODELS[:6]
+        return PREFERRED_GEMINI_MODELS[:]
 
 
 def call_gemini(
@@ -530,7 +520,7 @@ def call_gemini(
     for model in list(models):
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         try:
-            resp = requests.post(url, headers=req_headers, json=payload, timeout=25)
+            resp = requests.post(url, headers=req_headers, json=payload, timeout=18)
             if resp.status_code == 429:
                 print(f"[Gemini 429 rate limit on {model}] {resp.text[:200]}")
                 time.sleep(5)
