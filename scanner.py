@@ -588,7 +588,7 @@ def call_gemini(
     for model in list(models):
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         try:
-            resp = requests.post(url, headers=req_headers, json=payload, timeout=18)
+            resp = requests.post(url, headers=req_headers, json=payload, timeout=28)
             if resp.status_code == 429:
                 print(f"[Gemini 429 rate limit on {model}] {resp.text[:200]}")
                 time.sleep(5)

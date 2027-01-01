@@ -60,8 +60,13 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           if ! git diff --quiet state/seen.json; then
-            git add state/seen.json
-            git commit -m "chore: update seen news state"
-            git pull --rebase
-            git push
+            cp state/seen.json /tmp/seen_latest.json
+            git checkout -- state/seen.json
+            git pull --rebase origin main
+            cp /tmp/seen_latest.json state/seen.json
+            if ! git diff --quiet state/seen.json; then
+              git add state/seen.json
+              git commit -m "chore: update seen news state"
+              git push origin main
+            fi
           fi
