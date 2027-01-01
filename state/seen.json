@@ -236,17 +236,34 @@
     "4fcb5e9a39a6b0bd",
     "76d8a61718e15bf5",
     "6aae7bfc85e15368",
-    "9c3d16dbb4371d07"
+    "9c3d16dbb4371d07",
+    "8e691a108a3c3494",
+    "ddee2ddbb8dad91c",
+    "4b77c9d0e625adc1",
+    "e9c72e8cd38bfffd",
+    "31972420bd4d7be7",
+    "b23b9974eaf82b22",
+    "304f044336aadeb2",
+    "ef4dc76a037662af",
+    "fdd7567b2d8a658c",
+    "7021ae56e86358ae",
+    "59e7cf7a7db7dcb1",
+    "bcab19e85364df5a",
+    "de95bb92fdff1304",
+    "879c99e9b95eaf0c",
+    "7af960b50693c203",
+    "feb32c55c8b4d110"
   ],
   "last_update_id": 350544371,
   "market": {
-    "date": "2027-01-01",
+    "date": "2027-01-02",
+    "baseline_price": 11762.39,
+    "session_active": false,
     "open_sent": false,
     "close_sent": false,
     "last_bist100_price": 11762.39,
-    "last_bist100_pct": 2.13,
+    "last_bist100_pct": null,
     "last_move_alert_ts": 0,
-    "crossed_levels": [],
-    "baseline_price": 11762.39
+    "crossed_levels": []
   }
 }
