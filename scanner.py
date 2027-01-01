@@ -755,113 +755,94 @@ def parse_tr_float(raw: str) -> float | None:
         return None
 
 
-def fetch_bloomberght_bist_index(code: str = "XU100") -> dict[str, Any] | None:
-    """Fallback parser reading BIST index snapshot from Bloomberg HT's public /borsa table."""
+def fetch_bloomberght_bist_all() -> dict[str, dict[str, Any]]:
+    """Reads verified BIST 100, BIST 30, and XBANK snapshots from Bloomberg HT's /borsa table."""
+    found: dict[str, dict[str, Any]] = {}
+    targets = ("XU100", "XU030", "XBANK")
     try:
         resp = requests.get("https://www.bloomberght.com/borsa", headers=HEADERS, timeout=10)
         if resp.status_code != 200:
             print(f"[BloombergHT Borsa HTTP {resp.status_code}]")
-            return None
+            return found
         soup = BeautifulSoup(resp.content, "html.parser")
+        now_tr = datetime.now(TR_TZ)
         for row in soup.find_all("tr"):
             cells = [re.sub(r"\s+", " ", c.get_text(" ", strip=True)) for c in row.find_all(["td", "th"])]
-            if len(cells) >= 3 and code in cells[0].upper():
-                price = parse_tr_float(cells[1])
-                pct = parse_tr_float(cells[2])
-                if price is not None and pct is not None:
-                    prev_close = price / (1.0 + pct / 100.0) if (1.0 + pct / 100.0) != 0 else price
-                    now_tr = datetime.now(TR_TZ)
-                    return {
-                        "symbol": f"{code}.IS",
-                        "price": price,
-                        "prev_close": prev_close,
-                        "open": None,
-                        "day_high": None,
-                        "day_low": None,
-                        "pct": pct,
-                        "dt_tr": now_tr,
-                        "date_str": "",  # Bloomberg HT table has no date stamp; do not fire holiday alerts blindly
-                        "time_str": now_tr.strftime("%H:%M"),
-                        "source": "Bloomberg HT",
-                    }
+            if len(cells) < 3:
+                continue
+            head = cells[0].upper()
+            for code in targets:
+                if code in head and code not in found:
+                    price = parse_tr_float(cells[1])
+                    pct = parse_tr_float(cells[2])
+                    if price is not None and pct is not None:
+                        prev_close = price / (1.0 + pct / 100.0) if (1.0 + pct / 100.0) != 0 else price
+                        found[code] = {
+                            "symbol": f"{code}.IS",
+                            "price": price,
+                            "prev_close": prev_close,
+                            "open": None,
+                            "day_high": None,
+                            "day_low": None,
+                            "pct": pct,
+                            "dt_tr": now_tr,
+                            "date_str": "",
+                            "time_str": now_tr.strftime("%H:%M"),
+                            "source": "Bloomberg HT",
+                        }
     except Exception as exc:
         print(f"[BloombergHT Borsa error] {exc}")
-    return None
+    return found
 
 
 def fetch_yahoo_quote(symbol: str) -> dict[str, Any] | None:
-    """Fetches latest verified market quote from Yahoo Finance chart API (~15m delayed for BIST)."""
-    last_err = ""
+    """Optional fallback quote fetcher from Yahoo Finance chart API."""
     yahoo_headers = {
         **HEADERS,
         "Accept": "application/json,text/plain,*/*",
         "Referer": "https://finance.yahoo.com/",
     }
-    for params in ({"interval": "15m", "range": "1d"}, {"interval": "1d", "range": "5d"}):
-        for host in ("query2.finance.yahoo.com", "query1.finance.yahoo.com"):
-            url = f"https://{host}/v8/finance/chart/{symbol}"
-            try:
-                resp = requests.get(url, headers=yahoo_headers, params=params, timeout=10)
-                if resp.status_code != 200:
-                    last_err = f"{host} HTTP {resp.status_code}"
-                    continue
-                result_list = resp.json().get("chart", {}).get("result") or []
-                if not result_list:
-                    last_err = f"{host} empty result"
-                    continue
-                chart = result_list[0]
-                meta = chart.get("meta") or {}
-                price = meta.get("regularMarketPrice")
-                market_ts = meta.get("regularMarketTime")
-                prev_close = meta.get("regularMarketPreviousClose") or meta.get("previousClose")
-                if prev_close is None:
-                    if params["range"] == "1d":
-                        prev_close = meta.get("chartPreviousClose")
-                    else:
-                        closes = [
-                            float(c)
-                            for c in ((chart.get("indicators", {}).get("quote") or [{}])[0].get("close") or [])
-                            if c is not None
-                        ]
-                        prev_close = closes[-2] if len(closes) >= 2 else meta.get("chartPreviousClose")
-
-                if not price or not prev_close or not market_ts:
-                    last_err = f"{host} missing price/ts"
-                    continue
-
-                price_f = float(price)
-                prev_f = float(prev_close)
-                pct = ((price_f - prev_f) / prev_f) * 100.0
-                open_val = meta.get("regularMarketOpen")
-                if open_val is None:
-                    opens = (chart.get("indicators", {}).get("quote") or [{}])[0].get("open") or []
-                    for o in opens:
-                        if o is not None:
-                            open_val = float(o)
-                            break
-
-                dt_tr = datetime.fromtimestamp(int(market_ts), tz=TR_TZ)
-                return {
-                    "symbol": symbol,
-                    "price": price_f,
-                    "prev_close": prev_f,
-                    "open": float(open_val) if open_val is not None else None,
-                    "day_high": float(meta["regularMarketDayHigh"]) if meta.get("regularMarketDayHigh") else None,
-                    "day_low": float(meta["regularMarketDayLow"]) if meta.get("regularMarketDayLow") else None,
-                    "pct": pct,
-                    "dt_tr": dt_tr,
-                    "date_str": dt_tr.strftime("%Y-%m-%d"),
-                    "time_str": dt_tr.strftime("%H:%M"),
-                    "source": "Yahoo Finance",
-                }
-            except Exception as exc:
-                last_err = f"{host} {exc}"
+    for host in ("query2.finance.yahoo.com", "query1.finance.yahoo.com"):
+        url = f"https://{host}/v8/finance/chart/{symbol}"
+        try:
+            resp = requests.get(
+                url,
+                headers=yahoo_headers,
+                params={"interval": "15m", "range": "1d"},
+                timeout=8,
+            )
+            if resp.status_code != 200:
+                continue
+            result_list = resp.json().get("chart", {}).get("result") or []
+            if not result_list:
+                continue
+            chart = result_list[0]
+            meta = chart.get("meta") or {}
+            price = meta.get("regularMarketPrice")
+            market_ts = meta.get("regularMarketTime")
+            prev_close = meta.get("regularMarketPreviousClose") or meta.get("previousClose") or meta.get("chartPreviousClose")
+            if not price or not prev_close or not market_ts:
                 continue
 
-    if last_err:
-        print(f"[Yahoo quote skip {symbol}] {last_err}")
-    if symbol in ("XU100.IS", "XU030.IS"):
-        return fetch_bloomberght_bist_index(symbol.removesuffix(".IS"))
+            price_f = float(price)
+            prev_f = float(prev_close)
+            pct = ((price_f - prev_f) / prev_f) * 100.0
+            dt_tr = datetime.fromtimestamp(int(market_ts), tz=TR_TZ)
+            return {
+                "symbol": symbol,
+                "price": price_f,
+                "prev_close": prev_f,
+                "open": float(meta["regularMarketOpen"]) if meta.get("regularMarketOpen") else None,
+                "day_high": float(meta["regularMarketDayHigh"]) if meta.get("regularMarketDayHigh") else None,
+                "day_low": float(meta["regularMarketDayLow"]) if meta.get("regularMarketDayLow") else None,
+                "pct": pct,
+                "dt_tr": dt_tr,
+                "date_str": dt_tr.strftime("%Y-%m-%d"),
+                "time_str": dt_tr.strftime("%H:%M"),
+                "source": "Yahoo Finance",
+            }
+        except Exception:
+            continue
     return None
 
 
@@ -888,16 +869,19 @@ def check_bist_viop_market_events(
     all_items: list[dict[str, str]],
     market_state: dict[str, Any],
 ) -> tuple[dict[str, Any], int]:
-    """Monitors BIST 100 opening, sharp intraday moves, and closing using verified Yahoo Finance quotes."""
+    """Monitors BIST 100 opening, sharp intraday moves, and closing using Bloomberg HT (+Yahoo fallback)."""
     now_tr = datetime.now(TR_TZ)
     today_str = now_tr.strftime("%Y-%m-%d")
 
     if market_state.get("date") != today_str:
+        prev_known = market_state.get("last_bist100_price") or market_state.get("baseline_price")
         market_state = {
             "date": today_str,
+            "baseline_price": prev_known,
+            "session_active": False,
             "open_sent": False,
             "close_sent": False,
-            "last_bist100_price": None,
+            "last_bist100_price": prev_known,
             "last_bist100_pct": None,
             "last_move_alert_ts": 0,
             "crossed_levels": [],
@@ -907,26 +891,43 @@ def check_bist_viop_market_events(
     if now_tr.weekday() >= 5:
         return market_state, 0
 
-    xu100 = fetch_yahoo_quote("XU100.IS")
+    bht = fetch_bloomberght_bist_all()
+    xu100 = bht.get("XU100") or fetch_yahoo_quote("XU100.IS")
     if not xu100:
-        print("[BIST/VİOP Monitör] XU100.IS verisi alınamadı.")
+        print("[BIST/VİOP Monitör] XU100 verisi alınamadı.")
         return market_state, 0
 
     sign = "+" if xu100["pct"] >= 0 else ""
-    if xu100["date_str"] != today_str:
+
+    # Initialize baseline on first ever run so we never fire a false alert on a closed holiday
+    if market_state.get("baseline_price") is None:
+        market_state["baseline_price"] = xu100["price"]
+        market_state["last_bist100_price"] = xu100["price"]
+        market_state["last_bist100_pct"] = round(xu100["pct"], 2)
+
+    hm = now_tr.hour * 60 + now_tr.minute
+
+    # Detect whether today is an active BIST trading session (auto-skips Turkish public holidays!)
+    if not market_state.get("session_active"):
+        baseline = float(market_state["baseline_price"])
+        if xu100["date_str"] == today_str:
+            market_state["session_active"] = True
+        elif hm >= 10 * 60 and abs(xu100["price"] - baseline) > 0.01:
+            market_state["session_active"] = True
+
+    if not market_state.get("session_active"):
         print(
-            f"[BIST/VİOP Monitör] BIST 100={format_tr_num(xu100['price'])} ({sign}%{format_tr_num(xu100['pct'])}), "
-            f"veri_tarihi={xu100['date_str']} (bugün {today_str} için seans henüz açılmadı veya tatil)"
+            f"[BIST/VİOP Monitör] BIST 100={format_tr_num(xu100['price'])} ({sign}%{format_tr_num(xu100['pct'])}) "
+            f"[{xu100['source']}] | seans henüz açılmadı veya tatil (referans={format_tr_num(market_state['baseline_price'])})"
         )
         return market_state, 0
 
-    hm = now_tr.hour * 60 + now_tr.minute
     event_type = ""
     event_label = ""
     move_reason = ""
 
-    # 1) BIST 100 Açılış (TR 10:00 - 10:45)
-    if (10 * 60 <= hm <= 10 * 60 + 45) and not market_state.get("open_sent"):
+    # 1) BIST 100 Açılış (TR 10:00 - 10:50)
+    if (10 * 60 <= hm <= 10 * 60 + 50) and not market_state.get("open_sent"):
         event_type = "ACILIS"
         event_label = "BIST 100 AÇILIŞ"
         market_state["open_sent"] = True
@@ -978,43 +979,29 @@ def check_bist_viop_market_events(
 
     print(
         f"[BIST/VİOP Monitör] BIST 100={format_tr_num(xu100['price'])} ({sign}%{format_tr_num(xu100['pct'])}) "
-        f"@ {xu100['time_str']} TR | tetiklenen={event_type or 'yok'}"
+        f"[{xu100['source']}] @ {xu100['time_str']} TR | tetiklenen={event_type or 'yok'}"
     )
 
     if not event_type:
         return market_state, 0
 
-    # Fetch supporting verified quotes only when an alert actually fires
-    xu030 = fetch_yahoo_quote("XU030.IS")
-    usdtry = fetch_yahoo_quote("USDTRY=X")
-    gold = fetch_yahoo_quote("GC=F")
-    brent = fetch_yahoo_quote("BZ=F")
+    xu030 = bht.get("XU030")
+    xbank = bht.get("XBANK")
 
     lines = [
         f"Olay Türü: {event_label}",
-        f"Veri Saati (TR): {xu100['date_str']} {xu100['time_str']} (Yahoo Finance ~15 dk gecikmeli piyasa verisi)",
+        f"Kaynak: {xu100['source']} (15 dk gecikmeli piyasa verisi)",
+        f"Veri Saati (TR): {today_str} {xu100['time_str']}",
         f"BIST 100 (XU100): {format_tr_num(xu100['price'])} puan ({sign}%{format_tr_num(xu100['pct'])})",
-        f"BIST 100 Önceki Kapanış: {format_tr_num(xu100['prev_close'])} puan",
     ]
-    if xu100["open"] is not None:
-        lines.append(f"BIST 100 Açılış: {format_tr_num(xu100['open'])} puan")
-    if xu100["day_low"] is not None and xu100["day_high"] is not None:
-        lines.append(
-            f"BIST 100 Gün İçi Aralık: {format_tr_num(xu100['day_low'])} - {format_tr_num(xu100['day_high'])}"
-        )
     if move_reason:
         lines.append(f"Alarm Nedeni: {move_reason}")
     if xu030:
         s30 = "+" if xu030["pct"] >= 0 else ""
         lines.append(f"BIST 30 (XU030): {format_tr_num(xu030['price'])} puan ({s30}%{format_tr_num(xu030['pct'])})")
-    if usdtry:
-        lines.append(f"Dolar/TL: {format_tr_num(usdtry['price'], 2)}")
-    if gold:
-        sg = "+" if gold["pct"] >= 0 else ""
-        lines.append(f"Ons Altın: {format_tr_num(gold['price'], 1)} dolar ({sg}%{format_tr_num(gold['pct'])})")
-    if brent:
-        sb = "+" if brent["pct"] >= 0 else ""
-        lines.append(f"Brent Petrol: {format_tr_num(brent['price'], 2)} dolar ({sb}%{format_tr_num(brent['pct'])})")
+    if xbank:
+        sb = "+" if xbank["pct"] >= 0 else ""
+        lines.append(f"Bankacılık Endeksi (XBANK): {format_tr_num(xbank['price'])} puan ({sb}%{format_tr_num(xbank['pct'])})")
 
     headlines = collect_related_bist_headlines(all_items, limit=5)
     if headlines:
@@ -1025,8 +1012,8 @@ def check_bist_viop_market_events(
     item = {
         "source": f"BIST 100 & VİOP Monitörü ({event_label})",
         "title": f"{event_label}: BIST 100 {format_tr_num(xu100['price'])} ({sign}%{format_tr_num(xu100['pct'])})",
-        "link": "https://finance.yahoo.com/quote/XU100.IS",
-        "published": f"{xu100['date_str']} {xu100['time_str']} TR",
+        "link": "https://www.bloomberght.com/borsa",
+        "published": f"{today_str} {xu100['time_str']} TR",
         "summary": data_packet,
     }
 
@@ -1041,7 +1028,7 @@ def check_bist_viop_market_events(
     header = (
         f"[{event_label}] BIST 100: {format_tr_num(xu100['price'])} ({sign}%{format_tr_num(xu100['pct'])})\n"
         f"{result.get('kisa_baslik', item['title'])}\n\n"
-        f"Veri Saati: {xu100['time_str']} TR\n"
+        f"Kaynak: {xu100['source']} ({xu100['time_str']} TR)\n"
         f"Aşağıdaki mesajı basılı tutup kopyalayarak X'te paylaşabilirsin:"
     )
     if send_telegram(tg_token, tg_chat_id, header):
