@@ -347,16 +347,16 @@ DIRECT_BODY_SOURCES = {
 
 PREFERRED_GEMINI_MODELS = [
     "gemini-3.6-flash",
-    "gemini-3.5-flash-lite",
     "gemini-3.5-flash",
-    "gemini-3.1-flash-lite",
     "gemini-3.8-flash",
     "gemini-flash-latest",
     "gemini-3.7-flash",
     "gemini-3.0-flash",
     "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
     "gemini-2.0-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash-lite",
 ]
 
 EXCLUDED_MODEL_TOKENS = (
@@ -373,7 +373,27 @@ EXCLUDED_MODEL_TOKENS = (
 )
 
 URL_REGEX = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+STANDALONE_TAGS_LINE = re.compile(r"^(?:[$#][A-Za-z0-9_ÇĞİÖŞÜçğıöşü]+(?:\s+|$))+$")
 MAX_INBOX_PER_RUN = 5
+
+
+def clean_draft_text(text: str) -> str:
+    """Removes stray standalone bottom ticker/hashtag lines and accidental markdown."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return ""
+    cleaned = cleaned.replace("—", " - ")
+    lines = cleaned.splitlines()
+    while lines:
+        last = lines[-1].strip()
+        if not last:
+            lines.pop()
+            continue
+        if STANDALONE_TAGS_LINE.match(last):
+            lines.pop()
+            continue
+        break
+    return "\n".join(lines).strip()
 
 
 def local_priority_score(item: dict[str, str]) -> int:
@@ -449,7 +469,7 @@ def discover_gemini_models(api_key: str) -> list[str]:
             )
             ordered.extend(fallback)
 
-        selected = ordered[:5] if ordered else PREFERRED_GEMINI_MODELS[:6]
+        selected = ordered[:6] if ordered else PREFERRED_GEMINI_MODELS[:6]
         print(f"Aktif Gemini model adayları: {selected}")
         return selected
     except Exception as exc:
@@ -473,11 +493,14 @@ def call_gemini(
     if manual_request:
         extra_note = (
             "\n\nKULLANICI ÖZEL İSTEĞİ: Kullanıcı bu linki veya metni özellikle X Premium gönderisine "
-            "çevirmeni istedi. Kaynak İngilizce ya da başka bir yabancı dildeyse çeviri kokusu olmadan "
-            "doğal, akıcı günlük Türkçeye aktar. Tüm üslup, ilk 280 karakter, teyit, sıfır uydurma, "
-            "sıfır emoji ve alt hashtag yasağı kurallarına uy. Metinde yeterli bilgi varsa önem puanına "
-            "bakmaksızın paylasilsin_mi: true yap ve x_gonderisi taslağını mutlaka hazırla. "
-            "Sadece metin tamamen boş veya okunamazsa YETERSIZ_VERI dön."
+            "çevirmeni istedi. ASLA kuru bir haber ajansı özeti ya da çeviri metni gibi yazma! "
+            "Haberi okuyup kafasında tartmış gerçek bir insan ve tecrübeli piyasa yorumcusu gibi "
+            "doğal, akıcı konuşma Türkçesiyle anlat. Yabancı finans terimlerini (tröst, DAF vb.) "
+            "günlük Türkçeyle açıkla, varsa basit oran/cep hesabını yap, okuyucunun aklındaki ilk "
+            "pratik soruyu cevapla ve sakin 1. tekil piyasa okumanı ekle. Gönderinin en altına ASLA "
+            "tek başına $NVDA veya #BIST100 gibi kod/hashtag satırı koyma (gerekiyorsa metnin içinde "
+            "doğal geçir). Metinde yeterli bilgi varsa önem puanına bakmaksızın paylasilsin_mi: true "
+            "yap ve x_gonderisi alanını doldur. Sadece metin tamamen boşsa YETERSIZ_VERI dön."
         )
 
     user_message = (
@@ -494,7 +517,7 @@ def call_gemini(
         "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
         "contents": [{"role": "user", "parts": [{"text": user_message}]}],
         "generationConfig": {
-            "temperature": 0.4,
+            "temperature": 0.65,
             "responseMimeType": "application/json",
         },
     }
@@ -537,8 +560,10 @@ def call_gemini(
             text = re.sub(r"^```(?:json)?\s*", "", text)
             text = re.sub(r"\s*```$", "", text)
             parsed = json.loads(text)
-            # Promote the healthy fast model to index 0 for remaining items in this run
-            if model in models and models[0] != model:
+            if isinstance(parsed, dict) and parsed.get("x_gonderisi"):
+                parsed["x_gonderisi"] = clean_draft_text(str(parsed["x_gonderisi"]))
+            # Promote the healthy non-lite model to index 0 for remaining items in this run
+            if model in models and models[0] != model and "lite" not in model.lower():
                 models.remove(model)
                 models.insert(0, model)
             return parsed
