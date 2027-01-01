@@ -157,16 +157,18 @@
     "2779bc2e231b8d5f",
     "306c70546ee6ee48",
     "7c1c79ae9b326817",
-    "7fa70817347d8dc9"
+    "7fa70817347d8dc9",
+    "5a98f8e858f94ccb"
   ],
   "last_update_id": 350544369,
   "market": {
     "date": "2027-01-01",
     "open_sent": false,
     "close_sent": false,
-    "last_bist100_price": null,
-    "last_bist100_pct": null,
+    "last_bist100_price": 11762.39,
+    "last_bist100_pct": 2.13,
     "last_move_alert_ts": 0,
-    "crossed_levels": []
+    "crossed_levels": [],
+    "baseline_price": 11762.39
   }
 }
