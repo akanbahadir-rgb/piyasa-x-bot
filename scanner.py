@@ -45,7 +45,7 @@ RSS_FEEDS: list[tuple[str, str]] = [
     ("Investing TR Emtia", "https://tr.investing.com/rss/news_11.rss"),
     (
         "VİOP / BIST 30 Vadeli",
-        'https://news.google.com/rss/search?q=(VİOP+OR+"BIST+30+vadeli"+OR+"akşam+seansı"+OR+"devre+kesici")+(açılış+OR+kapanış+OR+yükseliş+OR+düşüş+OR+başladı+OR+tamamladı)+when:1d&hl=tr&gl=TR&ceid=TR:tr',
+        'https://news.google.com/rss/search?q=("VİOP"+OR+"BIST+30+vadeli"+OR+"akşam+seansı"+OR+"devre+kesici")+borsa+when:1d&hl=tr&gl=TR&ceid=TR:tr',
     ),
     (
         "ForInvest",
@@ -148,6 +148,8 @@ NOISE_KEYWORDS = [
     "süper lig",
     "hava durumu",
     "canlı altın fiyatları",
+    "bugün altın fiyatları",
+    "canlı ve anlık",
     "dolar ne kadar oldu",
     "euro kaç tl",
     "gram altın ne kadar",
@@ -739,59 +741,127 @@ def format_tr_num(value: float | None, decimals: int = 2) -> str:
     return formatted.replace(",", "_").replace(".", ",").replace("_", ".")
 
 
+def parse_tr_float(raw: str) -> float | None:
+    cleaned = re.sub(r"[^0-9,.\-+]", "", raw or "").strip()
+    if not cleaned:
+        return None
+    if "," in cleaned and "." in cleaned:
+        cleaned = cleaned.replace(".", "").replace(",", ".")
+    elif "," in cleaned:
+        cleaned = cleaned.replace(",", ".")
+    try:
+        return float(cleaned)
+    except ValueError:
+        return None
+
+
+def fetch_bloomberght_bist_index(code: str = "XU100") -> dict[str, Any] | None:
+    """Fallback parser reading BIST index snapshot from Bloomberg HT's public /borsa table."""
+    try:
+        resp = requests.get("https://www.bloomberght.com/borsa", headers=HEADERS, timeout=10)
+        if resp.status_code != 200:
+            print(f"[BloombergHT Borsa HTTP {resp.status_code}]")
+            return None
+        soup = BeautifulSoup(resp.content, "html.parser")
+        for row in soup.find_all("tr"):
+            cells = [re.sub(r"\s+", " ", c.get_text(" ", strip=True)) for c in row.find_all(["td", "th"])]
+            if len(cells) >= 3 and code in cells[0].upper():
+                price = parse_tr_float(cells[1])
+                pct = parse_tr_float(cells[2])
+                if price is not None and pct is not None:
+                    prev_close = price / (1.0 + pct / 100.0) if (1.0 + pct / 100.0) != 0 else price
+                    now_tr = datetime.now(TR_TZ)
+                    return {
+                        "symbol": f"{code}.IS",
+                        "price": price,
+                        "prev_close": prev_close,
+                        "open": None,
+                        "day_high": None,
+                        "day_low": None,
+                        "pct": pct,
+                        "dt_tr": now_tr,
+                        "date_str": "",  # Bloomberg HT table has no date stamp; do not fire holiday alerts blindly
+                        "time_str": now_tr.strftime("%H:%M"),
+                        "source": "Bloomberg HT",
+                    }
+    except Exception as exc:
+        print(f"[BloombergHT Borsa error] {exc}")
+    return None
+
+
 def fetch_yahoo_quote(symbol: str) -> dict[str, Any] | None:
     """Fetches latest verified market quote from Yahoo Finance chart API (~15m delayed for BIST)."""
-    for host in ("query2.finance.yahoo.com", "query1.finance.yahoo.com"):
-        url = f"https://{host}/v8/finance/chart/{symbol}"
-        try:
-            resp = requests.get(
-                url,
-                headers=HEADERS,
-                params={"interval": "5m", "range": "1d"},
-                timeout=10,
-            )
-            if resp.status_code != 200:
-                continue
-            result_list = resp.json().get("chart", {}).get("result") or []
-            if not result_list:
-                continue
-            chart = result_list[0]
-            meta = chart.get("meta") or {}
-            price = meta.get("regularMarketPrice")
-            prev_close = meta.get("chartPreviousClose") or meta.get("previousClose")
-            market_ts = meta.get("regularMarketTime")
-            if not price or not prev_close or not market_ts:
+    last_err = ""
+    yahoo_headers = {
+        **HEADERS,
+        "Accept": "application/json,text/plain,*/*",
+        "Referer": "https://finance.yahoo.com/",
+    }
+    for params in ({"interval": "15m", "range": "1d"}, {"interval": "1d", "range": "5d"}):
+        for host in ("query2.finance.yahoo.com", "query1.finance.yahoo.com"):
+            url = f"https://{host}/v8/finance/chart/{symbol}"
+            try:
+                resp = requests.get(url, headers=yahoo_headers, params=params, timeout=10)
+                if resp.status_code != 200:
+                    last_err = f"{host} HTTP {resp.status_code}"
+                    continue
+                result_list = resp.json().get("chart", {}).get("result") or []
+                if not result_list:
+                    last_err = f"{host} empty result"
+                    continue
+                chart = result_list[0]
+                meta = chart.get("meta") or {}
+                price = meta.get("regularMarketPrice")
+                market_ts = meta.get("regularMarketTime")
+                prev_close = meta.get("regularMarketPreviousClose") or meta.get("previousClose")
+                if prev_close is None:
+                    if params["range"] == "1d":
+                        prev_close = meta.get("chartPreviousClose")
+                    else:
+                        closes = [
+                            float(c)
+                            for c in ((chart.get("indicators", {}).get("quote") or [{}])[0].get("close") or [])
+                            if c is not None
+                        ]
+                        prev_close = closes[-2] if len(closes) >= 2 else meta.get("chartPreviousClose")
+
+                if not price or not prev_close or not market_ts:
+                    last_err = f"{host} missing price/ts"
+                    continue
+
+                price_f = float(price)
+                prev_f = float(prev_close)
+                pct = ((price_f - prev_f) / prev_f) * 100.0
+                open_val = meta.get("regularMarketOpen")
+                if open_val is None:
+                    opens = (chart.get("indicators", {}).get("quote") or [{}])[0].get("open") or []
+                    for o in opens:
+                        if o is not None:
+                            open_val = float(o)
+                            break
+
+                dt_tr = datetime.fromtimestamp(int(market_ts), tz=TR_TZ)
+                return {
+                    "symbol": symbol,
+                    "price": price_f,
+                    "prev_close": prev_f,
+                    "open": float(open_val) if open_val is not None else None,
+                    "day_high": float(meta["regularMarketDayHigh"]) if meta.get("regularMarketDayHigh") else None,
+                    "day_low": float(meta["regularMarketDayLow"]) if meta.get("regularMarketDayLow") else None,
+                    "pct": pct,
+                    "dt_tr": dt_tr,
+                    "date_str": dt_tr.strftime("%Y-%m-%d"),
+                    "time_str": dt_tr.strftime("%H:%M"),
+                    "source": "Yahoo Finance",
+                }
+            except Exception as exc:
+                last_err = f"{host} {exc}"
                 continue
 
-            price_f = float(price)
-            prev_f = float(prev_close)
-            pct = ((price_f - prev_f) / prev_f) * 100.0
-            open_val = meta.get("regularMarketOpen")
-            if open_val is None:
-                opens = (
-                    (chart.get("indicators", {}).get("quote") or [{}])[0].get("open")
-                    or []
-                )
-                for o in opens:
-                    if o is not None:
-                        open_val = float(o)
-                        break
-
-            dt_tr = datetime.fromtimestamp(int(market_ts), tz=TR_TZ)
-            return {
-                "symbol": symbol,
-                "price": price_f,
-                "prev_close": prev_f,
-                "open": float(open_val) if open_val is not None else None,
-                "day_high": float(meta["regularMarketDayHigh"]) if meta.get("regularMarketDayHigh") else None,
-                "day_low": float(meta["regularMarketDayLow"]) if meta.get("regularMarketDayLow") else None,
-                "pct": pct,
-                "dt_tr": dt_tr,
-                "date_str": dt_tr.strftime("%Y-%m-%d"),
-                "time_str": dt_tr.strftime("%H:%M"),
-            }
-        except Exception:
-            continue
+    if last_err:
+        print(f"[Yahoo quote skip {symbol}] {last_err}")
+    if symbol in ("XU100.IS", "XU030.IS"):
+        return fetch_bloomberght_bist_index(symbol.removesuffix(".IS"))
     return None
 
 
