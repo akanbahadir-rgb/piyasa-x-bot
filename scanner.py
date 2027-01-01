@@ -58,7 +58,8 @@ RSS_FEEDS: list[tuple[str, str]] = [
         "CNBC Markets",
         "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10000664",
     ),
-    ("Yahoo Finance", "https://finance.yahoo.com/news/rssindex"),
+    ("Investing Global Markets", "https://www.investing.com/rss/news_25.rss"),
+    ("Investing Global Economy", "https://www.investing.com/rss/news_14.rss"),
     (
         "Küresel Bankalar & Ekonomistler",
         'https://news.google.com/rss/search?q=(Reuters+OR+Bloomberg+OR+"Goldman+Sachs"+OR+"JPMorgan"+OR+"Morgan+Stanley"+OR+"Barclays"+OR+"The+Economist")+(Fed+OR+gold+OR+silver+OR+oil+OR+copper+OR+"S%26P+500"+OR+Nasdaq+OR+Bitcoin)+when:1d&hl=en-US&gl=US&ceid=US:en',
@@ -200,7 +201,7 @@ def fetch_kap_direct() -> list[dict[str, str]]:
         resp = requests.get(
             "https://www.kap.org.tr/tr/api/disclosures",
             headers={**HEADERS, "Accept": "application/json"},
-            timeout=10,
+            timeout=5,
         )
         if resp.status_code != 200:
             return []
@@ -266,6 +267,45 @@ def fetch_all_items() -> list[dict[str, str]]:
     return collected
 
 
+DIRECT_BODY_SOURCES = {
+    "Bloomberg HT",
+    "CNBC-e",
+    "Investing TR Ekonomi",
+    "Investing TR Borsa",
+    "Investing TR Emtia",
+    "Investing Global Markets",
+    "Investing Global Economy",
+    "CNBC Markets",
+}
+
+PREFERRED_GEMINI_MODELS = [
+    "gemini-flash-latest",
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3.1-flash-lite",
+    "gemini-3.0-flash",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
+]
+
+EXCLUDED_MODEL_TOKENS = (
+    "image",
+    "audio",
+    "tts",
+    "embedding",
+    "vision",
+    "live",
+    "native",
+    "computer",
+    "robotics",
+    "aqa",
+)
+
+
 def local_priority_score(item: dict[str, str]) -> int:
     text = f"{item['source']} {item['title']} {item['summary']}".lower()
     if any(bad in text for bad in NOISE_KEYWORDS):
@@ -273,6 +313,8 @@ def local_priority_score(item: dict[str, str]) -> int:
     score = 0
     if item["source"] == "KAP Resmi":
         score += 4
+    elif item["source"] in DIRECT_BODY_SOURCES:
+        score += 3
     if item["source"] in ("Bloomberg HT", "ForInvest", "KAP / Hedef Fiyat / Geri Alım"):
         score += 2
     for kw in PRIORITY_KEYWORDS:
@@ -281,7 +323,68 @@ def local_priority_score(item: dict[str, str]) -> int:
     return score
 
 
-def call_gemini(item: dict[str, str], body_text: str, api_key: str) -> dict[str, Any] | None:
+def discover_gemini_models(api_key: str) -> list[str]:
+    """Queries Gemini ListModels once to pick currently active text Flash models."""
+    url = "https://generativelanguage.googleapis.com/v1beta/models"
+    try:
+        resp = requests.get(
+            url,
+            headers={"x-goog-api-key": api_key},
+            params={"pageSize": 100},
+            timeout=15,
+        )
+        if resp.status_code != 200:
+            print(f"[Gemini ListModels HTTP {resp.status_code}] {resp.text[:250]}")
+            return PREFERRED_GEMINI_MODELS[:6]
+
+        available: set[str] = set()
+        for m in resp.json().get("models", []):
+            methods = m.get("supportedGenerationMethods") or []
+            if "generateContent" not in methods:
+                continue
+            name = (m.get("name") or "").removeprefix("models/")
+            if name:
+                available.add(name)
+
+        ordered = [m for m in PREFERRED_GEMINI_MODELS if m in available]
+        extras = sorted(
+            (
+                m
+                for m in available
+                if m not in ordered
+                and "flash" in m.lower()
+                and not any(tok in m.lower() for tok in EXCLUDED_MODEL_TOKENS)
+            ),
+            reverse=True,
+        )
+        ordered.extend(extras)
+
+        if not ordered:
+            fallback = sorted(
+                (
+                    m
+                    for m in available
+                    if "gemini" in m.lower()
+                    and not any(tok in m.lower() for tok in EXCLUDED_MODEL_TOKENS)
+                ),
+                reverse=True,
+            )
+            ordered.extend(fallback)
+
+        selected = ordered[:5] if ordered else PREFERRED_GEMINI_MODELS[:6]
+        print(f"Aktif Gemini model adayları: {selected}")
+        return selected
+    except Exception as exc:
+        print(f"[Gemini ListModels error] {exc}")
+        return PREFERRED_GEMINI_MODELS[:6]
+
+
+def call_gemini(
+    item: dict[str, str],
+    body_text: str,
+    api_key: str,
+    models: list[str],
+) -> dict[str, Any] | None:
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     content_block = item["summary"]
     if body_text:
@@ -306,31 +409,40 @@ def call_gemini(item: dict[str, str], body_text: str, api_key: str) -> dict[str,
         },
     }
 
-    models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.5-flash-lite"]
+    req_headers = {
+        "x-goog-api-key": api_key,
+        "Content-Type": "application/json",
+    }
+
     for model in models:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         try:
-            resp = requests.post(url, json=payload, timeout=45)
-            if resp.status_code == 404:
-                continue
+            resp = requests.post(url, headers=req_headers, json=payload, timeout=45)
             if resp.status_code == 429:
-                print(f"[Gemini 429 rate limit on {model}] waiting 10s...")
-                time.sleep(10)
+                print(f"[Gemini 429 rate limit on {model}] {resp.text[:200]}")
+                time.sleep(8)
                 continue
             if resp.status_code != 200:
-                print(f"[Gemini HTTP {resp.status_code} on {model}] {resp.text[:300]}")
+                print(f"[Gemini HTTP {resp.status_code} on {model}] {resp.text[:250]}")
                 continue
 
             data = resp.json()
-            text = (
-                data.get("candidates", [{}])[0]
-                .get("content", {})
-                .get("parts", [{}])[0]
-                .get("text", "")
-                .strip()
-            )
-            if not text:
+            candidates = data.get("candidates") or []
+            if not candidates:
+                print(f"[Gemini empty candidates on {model}] {str(data.get('promptFeedback', ''))[:200]}")
                 continue
+
+            parts = candidates[0].get("content", {}).get("parts") or []
+            text_parts = [
+                p.get("text", "")
+                for p in parts
+                if isinstance(p, dict) and p.get("text") and not p.get("thought")
+            ]
+            text = "\n".join(text_parts).strip()
+            if not text:
+                print(f"[Gemini empty text on {model}] finishReason={candidates[0].get('finishReason')}")
+                continue
+
             # Strip accidental markdown code fences if present
             text = re.sub(r"^```(?:json)?\s*", "", text)
             text = re.sub(r"\s*```$", "", text)
@@ -373,13 +485,6 @@ def main() -> int:
         print("HATA: GEMINI_API_KEY, TELEGRAM_TOKEN ve TELEGRAM_CHAT_ID Secrets tanımlı olmalı.")
         return 1
 
-    if test_mode and not dry_run:
-        send_telegram(
-            tg_token,
-            tg_chat_id,
-            "Piyasa X Botu başarıyla bağlandı ve çalışıyor. Şimdi canlı kaynaklardan 1 örnek tarama yapıp taslak göndereceğim...",
-        )
-
     seen_list = load_seen()
     seen_set = set(seen_list)
     first_boot = len(seen_list) == 0
@@ -420,7 +525,9 @@ def main() -> int:
         save_seen(seen_list)
         return 0
 
-    max_calls = 3 if test_mode else (2 if first_boot else MAX_AI_CALLS)
+    gemini_models = discover_gemini_models(gemini_key)
+
+    max_calls = 5 if test_mode else (2 if first_boot else MAX_AI_CALLS)
     max_alerts = 1 if test_mode else (1 if first_boot else MAX_ALERTS_PER_RUN)
     min_score = 5 if test_mode else MIN_IMPORTANCE_SCORE
 
@@ -428,9 +535,9 @@ def main() -> int:
     for idx, (local_score, _, item) in enumerate(fresh_items[:max_calls]):
         if alerts_sent >= max_alerts:
             break
-        print(f"Değerlendiriliyor ({idx + 1}/{min(len(fresh_items), max_calls)}): [{local_score}] {item['title']}")
+        print(f"Değerlendiriliyor ({idx + 1}/{min(len(fresh_items), max_calls)}): [{local_score}] ({item['source']}) {item['title']}")
         body = fetch_article_text(item["link"])
-        result = call_gemini(item, body, gemini_key)
+        result = call_gemini(item, body, gemini_key, gemini_models)
         time.sleep(4)  # Free tier RPM koruması
 
         if not result:
@@ -459,7 +566,7 @@ def main() -> int:
         send_telegram(
             tg_token,
             tg_chat_id,
-            "Test tamamlandı: Bot kaynakları başarıyla taradı ancak şu an 5/10 üstü yeni piyasa haberi çıkmadı. Piyasalar açıldığında önemli haberler otomatik düşecek.",
+            "Test tamamlandı: Bot kaynakları taradı ancak şu an 5/10 üstü yeni piyasa haberi çıkmadı. Piyasalar açıldığında önemli haberler otomatik düşecek.",
         )
 
     save_seen(seen_list)
