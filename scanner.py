@@ -61,7 +61,7 @@ RSS_FEEDS: list[tuple[str, str]] = [
     ("Investing Global Markets", "https://www.investing.com/rss/news_25.rss"),
     ("Investing Global Economy", "https://www.investing.com/rss/news_14.rss"),
     ("Investing Global Emtia", "https://www.investing.com/rss/news_11.rss"),
-    ("CoinDesk", "https://www.coindesk.com/arc/outboundfeeds/rss/"),
+    ("Investing Global Kripto", "https://www.investing.com/rss/news_301.rss"),
     (
         "Küresel Bankalar & Ekonomistler",
         'https://news.google.com/rss/search?q=(Reuters+OR+Bloomberg+OR+"Goldman+Sachs"+OR+"JPMorgan"+OR+"Morgan+Stanley"+OR+"Barclays"+OR+"The+Economist")+(Fed+OR+gold+OR+silver+OR+oil+OR+copper+OR+"S%26P+500"+OR+Nasdaq+OR+Bitcoin)+when:1d&hl=en-US&gl=US&ceid=US:en',
@@ -144,21 +144,26 @@ NOISE_KEYWORDS = [
 ]
 
 
-def load_seen() -> list[str]:
+def load_state() -> tuple[list[str], int]:
     if not STATE_PATH.exists():
-        return []
+        return [], 0
     try:
         data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
-        return list(data.get("seen", []))
+        return list(data.get("seen", [])), int(data.get("last_update_id", 0) or 0)
     except Exception:
-        return []
+        return [], 0
 
 
-def save_seen(seen: list[str]) -> None:
+def save_state(seen: list[str], last_update_id: int) -> None:
     STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
     trimmed = seen[-MAX_SEEN:]
     STATE_PATH.write_text(
-        json.dumps({"seen": trimmed}, ensure_ascii=False, indent=2) + "\n",
+        json.dumps(
+            {"seen": trimmed, "last_update_id": last_update_id},
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
         encoding="utf-8",
     )
 
@@ -176,24 +181,65 @@ def clean_html(text: str) -> str:
     return re.sub(r"\s+", " ", soup.get_text(" ", strip=True)).strip()
 
 
-def fetch_article_text(url: str) -> str:
-    if not url or "news.google.com" in urlparse(url).netloc:
-        return ""
+def fetch_article_details(url: str) -> dict[str, str]:
+    """Fetches title, meta description, and main article text from any local or foreign URL."""
+    parsed_url = urlparse(url)
+    domain = (parsed_url.netloc or "").removeprefix("www.")
+    empty = {"domain": domain or "Web", "title": "", "summary": "", "body": "", "error": ""}
+    if not url or "news.google.com" in parsed_url.netloc:
+        return empty
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=8)
-        if resp.status_code != 200 or "text/html" not in resp.headers.get("content-type", ""):
-            return ""
+        resp = requests.get(url, headers=HEADERS, timeout=12, allow_redirects=True)
+        if resp.status_code != 200:
+            empty["error"] = f"HTTP {resp.status_code}"
+            return empty
+        if "text/html" not in resp.headers.get("content-type", ""):
+            empty["error"] = "HTML değil"
+            return empty
+
         soup = BeautifulSoup(resp.text, "html.parser")
-        for tag in soup(["script", "style", "nav", "footer", "header", "aside", "noscript"]):
+
+        og_title = soup.find("meta", property="og:title")
+        title = ""
+        if og_title and og_title.get("content"):
+            title = str(og_title["content"]).strip()
+        elif soup.title and soup.title.string:
+            title = soup.title.string.strip()
+
+        og_desc = soup.find("meta", property="og:description") or soup.find("meta", attrs={"name": "description"})
+        summary = str(og_desc["content"]).strip() if og_desc and og_desc.get("content") else ""
+
+        for tag in soup(["script", "style", "nav", "footer", "header", "aside", "noscript", "form"]):
             tag.decompose()
+
+        article_root = soup.find("article") or soup
         paragraphs = [
             re.sub(r"\s+", " ", p.get_text(" ", strip=True))
-            for p in soup.find_all("p")
+            for p in article_root.find_all("p")
         ]
-        good = [p for p in paragraphs if len(p) > 45]
-        return "\n".join(good)[:3200]
-    except Exception:
-        return ""
+        good = [p for p in paragraphs if len(p) > 35]
+        if len(good) < 2 and article_root is not soup:
+            paragraphs = [
+                re.sub(r"\s+", " ", p.get_text(" ", strip=True))
+                for p in soup.find_all("p")
+            ]
+            good = [p for p in paragraphs if len(p) > 35]
+
+        body = "\n".join(good)[:4500]
+        return {
+            "domain": domain or "Web",
+            "title": re.sub(r"\s+", " ", title),
+            "summary": re.sub(r"\s+", " ", summary),
+            "body": body,
+            "error": "",
+        }
+    except Exception as exc:
+        empty["error"] = str(exc)[:120]
+        return empty
+
+
+def fetch_article_text(url: str) -> str:
+    return fetch_article_details(url).get("body", "")
 
 
 def fetch_kap_direct() -> list[dict[str, str]]:
@@ -278,7 +324,7 @@ DIRECT_BODY_SOURCES = {
     "Investing Global Markets",
     "Investing Global Economy",
     "Investing Global Emtia",
-    "CoinDesk",
+    "Investing Global Kripto",
     "CNBC Markets",
 }
 
@@ -308,6 +354,9 @@ EXCLUDED_MODEL_TOKENS = (
     "robotics",
     "aqa",
 )
+
+URL_REGEX = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+MAX_INBOX_PER_RUN = 5
 
 
 def local_priority_score(item: dict[str, str]) -> int:
@@ -391,11 +440,23 @@ def call_gemini(
     body_text: str,
     api_key: str,
     models: list[str],
+    manual_request: bool = False,
 ) -> dict[str, Any] | None:
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     content_block = item["summary"]
     if body_text:
         content_block = f"{item['summary']}\n\nTam Metin Özeti:\n{body_text}"
+
+    extra_note = ""
+    if manual_request:
+        extra_note = (
+            "\n\nKULLANICI ÖZEL İSTEĞİ: Kullanıcı bu linki veya metni özellikle X Premium gönderisine "
+            "çevirmeni istedi. Kaynak İngilizce ya da başka bir yabancı dildeyse çeviri kokusu olmadan "
+            "doğal, akıcı günlük Türkçeye aktar. Tüm üslup, ilk 280 karakter, teyit, sıfır uydurma, "
+            "sıfır emoji ve alt hashtag yasağı kurallarına uy. Metinde yeterli bilgi varsa önem puanına "
+            "bakmaksızın paylasilsin_mi: true yap ve x_gonderisi taslağını mutlaka hazırla. "
+            "Sadece metin tamamen boş veya okunamazsa YETERSIZ_VERI dön."
+        )
 
     user_message = (
         f"<kaynak_veri>\n"
@@ -404,7 +465,7 @@ def call_gemini(
         f"Tarih/Saat: {item['published'] or now_str}\n"
         f"Başlık: {item['title']}\n"
         f"İçerik:\n{content_block}\n"
-        f"</kaynak_veri>"
+        f"</kaynak_veri>{extra_note}"
     )
 
     payload = {
@@ -485,6 +546,172 @@ def send_telegram(token: str, chat_id: str, text: str, disable_preview: bool = T
         return False
 
 
+def fetch_telegram_updates(token: str, last_update_id: int) -> list[dict[str, Any]]:
+    url = f"https://api.telegram.org/bot{token}/getUpdates"
+    params: dict[str, Any] = {
+        "timeout": 1,
+        "allowed_updates": '["message"]',
+    }
+    if last_update_id > 0:
+        params["offset"] = last_update_id + 1
+    try:
+        resp = requests.get(url, params=params, timeout=15)
+        if resp.status_code != 200:
+            print(f"[Telegram getUpdates HTTP {resp.status_code}] {resp.text[:200]}")
+            return []
+        data = resp.json()
+        if not data.get("ok"):
+            return []
+        return list(data.get("result") or [])
+    except Exception as exc:
+        print(f"[Telegram getUpdates error] {exc}")
+        return []
+
+
+def process_telegram_inbox(
+    tg_token: str,
+    tg_chat_id: str,
+    gemini_key: str,
+    gemini_models: list[str],
+    last_update_id: int,
+) -> tuple[int, int]:
+    """Reads user-sent links or news text from Telegram and turns them into X Premium drafts."""
+    updates = fetch_telegram_updates(tg_token, last_update_id)
+    if not updates:
+        return last_update_id, 0
+
+    now_ts = int(time.time())
+    first_init = last_update_id == 0
+    new_last_id = last_update_id
+    handled = 0
+
+    for upd in updates:
+        uid = int(upd.get("update_id") or 0)
+        if uid > new_last_id:
+            new_last_id = uid
+
+        msg = upd.get("message") or {}
+        chat = msg.get("chat") or {}
+        # Security: only process messages from the owner's Telegram chat
+        if str(chat.get("id", "")) != str(tg_chat_id):
+            continue
+
+        msg_date = int(msg.get("date") or 0)
+        # On first boot of inbox feature, skip stale pre-setup messages (>1h old)
+        if first_init and msg_date and (now_ts - msg_date) > 3600:
+            continue
+
+        raw_text = (msg.get("text") or msg.get("caption") or "").strip()
+        if not raw_text:
+            continue
+
+        lower = raw_text.lower()
+        if lower in ("/start", "/help", "yardım", "yardim", "merhaba", "selam"):
+            send_telegram(
+                tg_token,
+                tg_chat_id,
+                (
+                    "Bana yerli veya yabancı herhangi bir haber linki ya da doğrudan haber metni "
+                    "yapıştırabilirsin. En geç 15 dakika içinde senin tarzında X gönderisine çevirip geri atacağım."
+                ),
+            )
+            continue
+
+        if handled >= MAX_INBOX_PER_RUN:
+            continue
+
+        urls = URL_REGEX.findall(raw_text)
+        extra_user_note = URL_REGEX.sub("", raw_text).strip()
+
+        if urls:
+            target_url = urls[0].rstrip(".,);]")
+            print(f"[Telegram İstek] Link okunuyor: {target_url}")
+            details = fetch_article_details(target_url)
+            combined_body = details["body"]
+            if extra_user_note:
+                combined_body = f"Kullanıcı Notu: {extra_user_note}\n\n{combined_body}".strip()
+
+            if not details["body"] and len(details["summary"]) < 100 and len(extra_user_note) < 40:
+                send_telegram(
+                    tg_token,
+                    tg_chat_id,
+                    (
+                        f"Gönderdiğin linkin içeriğini site engellediği için okuyamadım ({details['domain']}). "
+                        f"Ücretli veya bot korumalı bir sayfa olabilir.\n\n"
+                        f"Haberin metnini kopyalayıp doğrudan buraya yapıştırırsan hemen X gönderisine çeviririm."
+                    ),
+                )
+                handled += 1
+                continue
+
+            item = {
+                "source": f"Senin Linkin ({details['domain']})",
+                "title": details["title"] or extra_user_note[:120] or details["domain"],
+                "link": target_url,
+                "published": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+                "summary": details["summary"] or extra_user_note,
+            }
+            result = call_gemini(item, combined_body, gemini_key, gemini_models, manual_request=True)
+            time.sleep(3)
+        else:
+            if len(raw_text) < 25:
+                send_telegram(
+                    tg_token,
+                    tg_chat_id,
+                    "X gönderisi hazırlayabilmem için bana bir haber linki (yerli/yabancı) veya haber metni yapıştırabilirsin.",
+                )
+                continue
+
+            print(f"[Telegram İstek] Doğrudan metin işleniyor ({len(raw_text)} karakter)")
+            item = {
+                "source": "Senin Gönderdiğin Metin",
+                "title": raw_text.splitlines()[0][:120],
+                "link": "Telegram üzerinden gönderilen metin",
+                "published": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+                "summary": raw_text[:600],
+            }
+            result = call_gemini(item, raw_text[:4500], gemini_key, gemini_models, manual_request=True)
+            time.sleep(3)
+
+        handled += 1
+        if not result:
+            send_telegram(
+                tg_token,
+                tg_chat_id,
+                "Gönderdiğin içeriği şu an yoğunluk nedeniyle işleyemedim. Birkaç dakika sonra tekrar atabilirsin.",
+            )
+            continue
+
+        draft = (result.get("x_gonderisi") or "").strip()
+        durum = result.get("durum", "")
+        print(f"  -> [Telegram İstek Sonuç] durum={durum}, taslak_var={bool(draft)}")
+
+        if draft:
+            header = (
+                f"[ÖZEL İSTEĞİN HAZIR] {item['source']}\n"
+                f"{result.get('kisa_baslik', item['title'])}\n\n"
+                f"Teyit: {result.get('teyit_notu', 'Gönderdiğin kaynak üzerinden hazırlandı.')}\n"
+            )
+            if item["link"].startswith("http"):
+                header += f"Kaynak: {item['link']}\n"
+            header += "\nAşağıdaki mesajı basılı tutup kopyalayarak X'te paylaşabilirsin:"
+
+            if send_telegram(tg_token, tg_chat_id, header):
+                time.sleep(0.5)
+                send_telegram(tg_token, tg_chat_id, draft)
+        else:
+            send_telegram(
+                tg_token,
+                tg_chat_id,
+                (
+                    f"Gönderdiğin içerikte X gönderisi yazmaya yetecek net veri bulamadım ({durum or 'YETERSIZ_VERI'}). "
+                    f"Haberin tam metnini kopyalayıp yapıştırırsan hemen hazırlayabilirim."
+                ),
+            )
+
+    return new_last_id, handled
+
+
 def main() -> int:
     test_mode = os.getenv("TEST_MODE", "").lower() in ("1", "true", "yes") or "--test" in sys.argv
     dry_run = "--dry-run" in sys.argv
@@ -497,9 +724,18 @@ def main() -> int:
         print("HATA: GEMINI_API_KEY, TELEGRAM_TOKEN ve TELEGRAM_CHAT_ID Secrets tanımlı olmalı.")
         return 1
 
-    seen_list = load_seen()
+    seen_list, last_update_id = load_state()
     seen_set = set(seen_list)
     first_boot = len(seen_list) == 0
+
+    gemini_models: list[str] = []
+    if not dry_run:
+        gemini_models = discover_gemini_models(gemini_key)
+        last_update_id, inbox_handled = process_telegram_inbox(
+            tg_token, tg_chat_id, gemini_key, gemini_models, last_update_id
+        )
+        if inbox_handled:
+            print(f"Telegram gelen kutusundan işlenen istek sayısı: {inbox_handled}")
 
     all_items = fetch_all_items()
     print(f"Toplam {len(all_items)} ham haber çekildi.")
@@ -534,10 +770,8 @@ def main() -> int:
 
     if not fresh_items:
         print("Yeni kayda değer haber yok.")
-        save_seen(seen_list)
+        save_state(seen_list, last_update_id)
         return 0
-
-    gemini_models = discover_gemini_models(gemini_key)
 
     max_calls = 5 if test_mode else (2 if first_boot else MAX_AI_CALLS)
     max_alerts = 1 if test_mode else (1 if first_boot else MAX_ALERTS_PER_RUN)
@@ -581,7 +815,7 @@ def main() -> int:
             "Test tamamlandı: Bot kaynakları taradı ancak şu an 5/10 üstü yeni piyasa haberi çıkmadı. Piyasalar açıldığında önemli haberler otomatik düşecek.",
         )
 
-    save_seen(seen_list)
+    save_state(seen_list, last_update_id)
     print(f"Tamamlandı. Telegram'a gönderilen taslak sayısı: {alerts_sent}")
     return 0
 
