@@ -60,6 +60,8 @@ RSS_FEEDS: list[tuple[str, str]] = [
     ),
     ("Investing Global Markets", "https://www.investing.com/rss/news_25.rss"),
     ("Investing Global Economy", "https://www.investing.com/rss/news_14.rss"),
+    ("Investing Global Emtia", "https://www.investing.com/rss/news_11.rss"),
+    ("CoinDesk", "https://www.coindesk.com/arc/outboundfeeds/rss/"),
     (
         "Küresel Bankalar & Ekonomistler",
         'https://news.google.com/rss/search?q=(Reuters+OR+Bloomberg+OR+"Goldman+Sachs"+OR+"JPMorgan"+OR+"Morgan+Stanley"+OR+"Barclays"+OR+"The+Economist")+(Fed+OR+gold+OR+silver+OR+oil+OR+copper+OR+"S%26P+500"+OR+Nasdaq+OR+Bitcoin)+when:1d&hl=en-US&gl=US&ceid=US:en',
@@ -275,17 +277,19 @@ DIRECT_BODY_SOURCES = {
     "Investing TR Emtia",
     "Investing Global Markets",
     "Investing Global Economy",
+    "Investing Global Emtia",
+    "CoinDesk",
     "CNBC Markets",
 }
 
 PREFERRED_GEMINI_MODELS = [
-    "gemini-flash-latest",
-    "gemini-3.8-flash",
-    "gemini-3.7-flash",
     "gemini-3.6-flash",
     "gemini-3.5-flash-lite",
     "gemini-3.5-flash",
     "gemini-3.1-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-flash-latest",
+    "gemini-3.7-flash",
     "gemini-3.0-flash",
     "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
@@ -307,15 +311,18 @@ EXCLUDED_MODEL_TOKENS = (
 
 
 def local_priority_score(item: dict[str, str]) -> int:
-    text = f"{item['source']} {item['title']} {item['summary']}".lower()
+    # Only match keywords against article title & summary, never the RSS feed label
+    text = f"{item['title']} {item['summary']}".lower()
     if any(bad in text for bad in NOISE_KEYWORDS):
         return -10
     score = 0
     if item["source"] == "KAP Resmi":
-        score += 4
+        score += 6
     elif item["source"] in DIRECT_BODY_SOURCES:
-        score += 3
-    if item["source"] in ("Bloomberg HT", "ForInvest", "KAP / Hedef Fiyat / Geri Alım"):
+        score += 5
+    elif "news.google.com" in item["link"] and len(item["summary"]) < 140:
+        score -= 2
+    if item["source"] in ("Bloomberg HT", "CNBC-e", "Investing TR Borsa", "Investing TR Ekonomi"):
         score += 2
     for kw in PRIORITY_KEYWORDS:
         if kw in text:
@@ -414,13 +421,13 @@ def call_gemini(
         "Content-Type": "application/json",
     }
 
-    for model in models:
+    for model in list(models):
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         try:
-            resp = requests.post(url, headers=req_headers, json=payload, timeout=45)
+            resp = requests.post(url, headers=req_headers, json=payload, timeout=25)
             if resp.status_code == 429:
                 print(f"[Gemini 429 rate limit on {model}] {resp.text[:200]}")
-                time.sleep(8)
+                time.sleep(5)
                 continue
             if resp.status_code != 200:
                 print(f"[Gemini HTTP {resp.status_code} on {model}] {resp.text[:250]}")
@@ -446,7 +453,12 @@ def call_gemini(
             # Strip accidental markdown code fences if present
             text = re.sub(r"^```(?:json)?\s*", "", text)
             text = re.sub(r"\s*```$", "", text)
-            return json.loads(text)
+            parsed = json.loads(text)
+            # Promote the healthy fast model to index 0 for remaining items in this run
+            if model in models and models[0] != model:
+                models.remove(model)
+                models.insert(0, model)
+            return parsed
         except Exception as exc:
             print(f"[Gemini parse/req error on {model}] {exc}")
     return None
