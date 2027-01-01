@@ -5,6 +5,7 @@ Gemini API ile x-piyasa-yorumcusu kurallarına göre süzer ve Telegram'a onayl�
 
 from __future__ import annotations
 
+import calendar
 import hashlib
 import json
 import os
@@ -28,6 +29,7 @@ MAX_SEEN = 600
 MAX_AI_CALLS = 5
 MAX_ALERTS_PER_RUN = 2
 MIN_IMPORTANCE_SCORE = 7
+MAX_NEWS_AGE_HOURS = 36
 
 HEADERS = {
     "User-Agent": (
@@ -331,9 +333,26 @@ def fetch_kap_direct() -> list[dict[str, str]]:
     return items
 
 
-def fetch_all_items() -> list[dict[str, str]]:
+def is_entry_fresh(entry: Any, max_age_hours: int) -> bool:
+    """Drops recycled/stale articles older than max_age_hours."""
+    parsed_time = getattr(entry, "published_parsed", None) or getattr(entry, "updated_parsed", None)
+    if not parsed_time:
+        return True
+    try:
+        pub_ts = calendar.timegm(parsed_time)
+        age_hours = (time.time() - pub_ts) / 3600.0
+        return age_hours <= max_age_hours
+    except Exception:
+        return True
+
+
+def fetch_all_items(skip_age_check: bool = False) -> list[dict[str, str]]:
     collected: list[dict[str, str]] = []
     collected.extend(fetch_kap_direct())
+
+    now_tr = datetime.now(TR_TZ)
+    max_age = 48 if now_tr.weekday() >= 5 else MAX_NEWS_AGE_HOURS
+    stale_dropped = 0
 
     for source_name, feed_url in RSS_FEEDS:
         try:
@@ -343,6 +362,9 @@ def fetch_all_items() -> list[dict[str, str]]:
                 continue
             parsed = feedparser.parse(resp.content)
             for entry in parsed.entries[:10]:
+                if (not skip_age_check) and (not is_entry_fresh(entry, max_age)):
+                    stale_dropped += 1
+                    continue
                 title = clean_html(getattr(entry, "title", "") or "")
                 link = (getattr(entry, "link", "") or "").strip()
                 summary = clean_html(getattr(entry, "summary", "") or getattr(entry, "description", "") or "")
@@ -361,6 +383,8 @@ def fetch_all_items() -> list[dict[str, str]]:
         except Exception as exc:
             print(f"[RSS error] {source_name}: {exc}")
 
+    if stale_dropped:
+        print(f"Bayat olduğu için elenen eski haber sayısı ({max_age} saat üstü): {stale_dropped}")
     return collected
 
 
@@ -510,7 +534,7 @@ def call_gemini(
     models: list[str],
     manual_request: bool = False,
 ) -> dict[str, Any] | None:
-    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    now_tr_str = datetime.now(TR_TZ).strftime("%Y-%m-%d %H:%M TR")
     content_block = item["summary"]
     if body_text:
         content_block = f"{item['summary']}\n\nTam Metin Özeti:\n{body_text}"
@@ -522,18 +546,20 @@ def call_gemini(
             "çevirmeni istedi. ASLA kuru bir haber ajansı özeti ya da çeviri metni gibi yazma! "
             "Haberi okuyup kafasında tartmış gerçek bir insan ve tecrübeli piyasa yorumcusu gibi "
             "doğal, akıcı konuşma Türkçesiyle anlat. Yabancı finans terimlerini (tröst, DAF vb.) "
-            "günlük Türkçeyle açıkla, varsa basit oran/cep hesabını yap, okuyucunun aklındaki ilk "
-            "pratik soruyu cevapla ve sakin 1. tekil piyasa okumanı ekle. Gönderinin en altına ASLA "
-            "tek başına $NVDA veya #BIST100 gibi kod/hashtag satırı koyma (gerekiyorsa metnin içinde "
-            "doğal geçir). Metinde yeterli bilgi varsa önem puanına bakmaksızın paylasilsin_mi: true "
-            "yap ve x_gonderisi alanını doldur. Sadece metin tamamen boşsa YETERSIZ_VERI dön."
+            "günlük Türkçeyle açıkla, varsa basit oran/cep hesabını yap, karşı risk/eksik tarafı "
+            "ekle, okuyucunun aklındaki ilk pratik soruyu cevapla ve sakin 1. tekil piyasa okumanı "
+            "yaz. Gönderinin en altına ASLA tek başına $NVDA veya #BIST100 gibi kod/hashtag satırı "
+            "koyma (gerekiyorsa metnin içinde doğal geçir). Metinde yeterli bilgi varsa önem puanına "
+            "ve eski tarih filtresine takılmadan paylasilsin_mi: true yap ve x_gonderisi alanını "
+            "doldur. Sadece metin tamamen boşsa YETERSIZ_VERI dön."
         )
 
     user_message = (
+        f"Bugünün Tarihi (TR): {now_tr_str}\n"
         f"<kaynak_veri>\n"
         f"Kaynak Adı: {item['source']}\n"
         f"Kaynak Linki: {item['link']}\n"
-        f"Tarih/Saat: {item['published'] or now_str}\n"
+        f"Tarih/Saat: {item['published'] or now_tr_str}\n"
         f"Başlık: {item['title']}\n"
         f"İçerik:\n{content_block}\n"
         f"</kaynak_veri>{extra_note}"
@@ -912,6 +938,159 @@ def collect_related_bist_headlines(all_items: list[dict[str, str]], limit: int =
     return "\n".join(relevant)
 
 
+def _extract_numeric(obj: Any, keys: tuple[str, ...]) -> float | None:
+    if isinstance(obj, (int, float)):
+        val_f = float(obj)
+        return None if val_f != val_f else val_f
+    if isinstance(obj, dict):
+        lower_map = {str(k).lower(): v for k, v in obj.items()}
+        for k in keys:
+            val = lower_map.get(k)
+            if val is not None:
+                if isinstance(val, (int, float)):
+                    val_f = float(val)
+                    if val_f == val_f:
+                        return val_f
+                else:
+                    parsed = parse_tr_float(str(val))
+                    if parsed is not None and parsed == parsed:
+                        return parsed
+    return None
+
+
+def fetch_borsapy_viop_and_fx() -> dict[str, Any]:
+    """Fetches verified Turkish market data (VIOP BIST 30 futures, USD/EUR, gold, silver, Brent) via borsapy."""
+    snapshot: dict[str, Any] = {"viop": None, "fx": {}}
+    try:
+        import borsapy as bp  # type: ignore
+    except Exception as exc:
+        print(f"[borsapy skip] {exc}")
+        return snapshot
+
+    # 1) VIOP BIST 30 Index Futures (İş Yatırım via borsapy)
+    try:
+        viop_client = bp.VIOP()
+        df = getattr(viop_client, "index_futures", None)
+        if df is not None and len(df) > 0:
+            rows = df.to_dict(orient="records") if hasattr(df, "to_dict") else []
+            chosen = None
+            for row in rows:
+                joined = " ".join(str(v) for v in row.values()).upper()
+                if "XU030" in joined or "BIST 30" in joined or "X030" in joined:
+                    chosen = row
+                    break
+            if chosen is None and rows:
+                chosen = rows[0]
+            if chosen:
+                price = _extract_numeric(
+                    chosen,
+                    ("price", "last", "last_price", "close", "son", "fiyat", "settlement"),
+                )
+                pct = _extract_numeric(
+                    chosen,
+                    ("change_pct", "change_percent", "pct_change", "daily_change_pct", "change", "degisim", "fark_yuzde"),
+                )
+                code = ""
+                for ck in ("code", "symbol", "contract", "kod", "sembol", "name"):
+                    for rk, rv in chosen.items():
+                        if str(rk).lower() == ck and rv:
+                            code = str(rv).strip()
+                            break
+                    if code:
+                        break
+                if price is not None:
+                    snapshot["viop"] = {
+                        "code": code or "VİOP BIST 30",
+                        "price": price,
+                        "pct": pct if pct is not None else 0.0,
+                        "source": "borsapy / İş Yatırım",
+                    }
+                else:
+                    print(f"[borsapy VIOP schema] cols={list(chosen.keys())} sample={str(chosen)[:220]}")
+    except Exception as exc:
+        print(f"[borsapy VIOP skip] {exc}")
+
+    # 2) Verified Turkish FX, Gold & Commodities (doviz.com via borsapy)
+    fx_targets = (
+        ("USD", "Dolar/TL"),
+        ("EUR", "Euro/TL"),
+        ("gram-altin", "Gram Altın (TL)"),
+        ("ons-altin", "Ons Altın (USD)"),
+        ("XAG-USD", "Ons Gümüş (USD)"),
+        ("BRENT", "Brent Petrol (USD)"),
+    )
+    for sym, label in fx_targets:
+        try:
+            cur = bp.FX(sym).current
+            price = _extract_numeric(cur, ("last", "selling", "buying", "price", "close"))
+            pct = _extract_numeric(cur, ("change_percent", "change_pct", "change", "daily_change"))
+            if price is not None:
+                snapshot["fx"][sym] = {
+                    "label": label,
+                    "price": price,
+                    "pct": pct,
+                }
+            else:
+                print(f"[borsapy FX schema {sym}] {type(cur).__name__}: {str(cur)[:180]}")
+        except Exception as exc:
+            print(f"[borsapy FX skip {sym}] {exc}")
+            continue
+
+    # Concise diagnostic log
+    parts = []
+    if snapshot["viop"]:
+        v = snapshot["viop"]
+        vs = "+" if v["pct"] >= 0 else ""
+        parts.append(f"VİOP({v['code']})={format_tr_num(v['price'])} ({vs}%{format_tr_num(v['pct'])})")
+    for sym in ("USD", "gram-altin", "ons-altin", "BRENT"):
+        if sym in snapshot["fx"]:
+            f = snapshot["fx"][sym]
+            parts.append(f"{f['label']}={format_tr_num(f['price'])}")
+    if parts:
+        print(f"[borsapy Canlı Veri] {' | '.join(parts)}")
+    return snapshot
+
+
+def _send_market_draft(
+    tg_token: str,
+    tg_chat_id: str,
+    gemini_key: str,
+    gemini_models: list[str],
+    event_label: str,
+    headline_tag: str,
+    data_lines: list[str],
+    source_label: str,
+    source_url: str,
+    time_str: str,
+    today_str: str,
+) -> int:
+    data_packet = "\n".join(data_lines)
+    item = {
+        "source": f"BIST 100 & VİOP Monitörü ({event_label})",
+        "title": f"{event_label}: {headline_tag}",
+        "link": source_url,
+        "published": f"{today_str} {time_str} TR",
+        "summary": data_packet,
+    }
+    result = call_gemini(item, data_packet, gemini_key, gemini_models, manual_request=True)
+    if not result:
+        return 0
+    draft = (result.get("x_gonderisi") or "").strip()
+    if not draft:
+        return 0
+    header = (
+        f"[{event_label}] {headline_tag}\n"
+        f"{result.get('kisa_baslik', item['title'])}\n\n"
+        f"Kaynak: {source_label} ({time_str} TR)\n"
+        f"Aşağıdaki mesajı basılı tutup kopyalayarak X'te paylaşabilirsin:"
+    )
+    if send_telegram(tg_token, tg_chat_id, header):
+        time.sleep(0.5)
+        send_telegram(tg_token, tg_chat_id, draft)
+        return 1
+    return 0
+
+
 def check_bist_viop_market_events(
     tg_token: str,
     tg_chat_id: str,
@@ -920,45 +1099,147 @@ def check_bist_viop_market_events(
     all_items: list[dict[str, str]],
     market_state: dict[str, Any],
 ) -> tuple[dict[str, Any], int]:
-    """Monitors BIST 100 opening, sharp intraday moves, and closing using Bloomberg HT (+Yahoo fallback)."""
+    """Monitors BIST 100 (Bloomberg HT) and VIOP/FX/Gold (borsapy) opening, sharp moves, and closing."""
     now_tr = datetime.now(TR_TZ)
     today_str = now_tr.strftime("%Y-%m-%d")
 
     if market_state.get("date") != today_str:
-        prev_known = market_state.get("last_bist100_price") or market_state.get("baseline_price")
+        prev_bist = market_state.get("last_bist100_price") or market_state.get("baseline_price")
+        prev_viop = market_state.get("last_viop_price") or market_state.get("viop_baseline_price")
         market_state = {
             "date": today_str,
-            "baseline_price": prev_known,
+            "baseline_price": prev_bist,
             "session_active": False,
             "open_sent": False,
             "close_sent": False,
-            "last_bist100_price": prev_known,
+            "last_bist100_price": prev_bist,
             "last_bist100_pct": None,
             "last_move_alert_ts": 0,
             "crossed_levels": [],
+            "viop_baseline_price": prev_viop,
+            "viop_session_active": False,
+            "viop_open_sent": False,
+            "last_viop_price": prev_viop,
+            "last_viop_move_ts": 0,
+            "viop_crossed_levels": [],
         }
 
-    # Skip weekends cleanly (BIST closed Sat/Sun)
+    # Skip weekends cleanly (BIST & VIOP closed Sat/Sun)
     if now_tr.weekday() >= 5:
         return market_state, 0
 
     bht = fetch_bloomberght_bist_all()
+    bp_data = fetch_borsapy_viop_and_fx()
     xu100 = bht.get("XU100") or fetch_yahoo_quote("XU100.IS")
+    viop = bp_data.get("viop")
+    fx_map = bp_data.get("fx") or {}
+
+    hm = now_tr.hour * 60 + now_tr.minute
+    time_str = now_tr.strftime("%H:%M")
+    sent_count = 0
+
+    def append_supporting_fx_lines(lines: list[str]) -> None:
+        for sym in ("USD", "EUR", "gram-altin", "ons-altin", "XAG-USD", "BRENT"):
+            f = fx_map.get(sym)
+            if f:
+                pct_part = ""
+                if f.get("pct") is not None:
+                    fs = "+" if f["pct"] >= 0 else ""
+                    pct_part = f" ({fs}%{format_tr_num(f['pct'])})"
+                lines.append(f"{f['label']}: {format_tr_num(f['price'])}{pct_part}")
+
+    # --- A) VIOP BIST 30 Futures Monitor (Morning 09:30-09:55 & Sharp Moves 09:35-22:55 TR) ---
+    if viop:
+        v_sign = "+" if viop["pct"] >= 0 else ""
+        if market_state.get("viop_baseline_price") is None:
+            market_state["viop_baseline_price"] = viop["price"]
+            market_state["last_viop_price"] = viop["price"]
+
+        if not market_state.get("viop_session_active"):
+            v_base = float(market_state["viop_baseline_price"])
+            if hm >= 9 * 60 + 30 and abs(viop["price"] - v_base) > 0.01:
+                market_state["viop_session_active"] = True
+
+        viop_event = ""
+        viop_label = ""
+        viop_reason = ""
+        if market_state.get("viop_session_active"):
+            if (9 * 60 + 30 <= hm <= 9 * 60 + 55) and not market_state.get("viop_open_sent"):
+                viop_event = "VIOP_ACILIS"
+                viop_label = "VİOP SABAH AÇILIŞ"
+                market_state["viop_open_sent"] = True
+            elif 9 * 60 + 35 <= hm <= 22 * 60 + 55:
+                now_ts = int(time.time())
+                v_cool = (now_ts - int(market_state.get("last_viop_move_ts") or 0)) >= 45 * 60
+                v_prev = market_state.get("last_viop_price")
+                v_step = ((viop["price"] - float(v_prev)) / float(v_prev) * 100.0) if v_prev else 0.0
+                v_crossed = list(market_state.get("viop_crossed_levels") or [])
+                v_new_lvl = ""
+                for level in (2, 3, 4, 5):
+                    if viop["pct"] >= level and f"+{level}" not in v_crossed:
+                        v_new_lvl = f"+%{level}"
+                        v_crossed.append(f"+{level}")
+                    elif viop["pct"] <= -level and f"-{level}" not in v_crossed:
+                        v_new_lvl = f"-%{level}"
+                        v_crossed.append(f"-{level}")
+                market_state["viop_crossed_levels"] = v_crossed
+
+                if v_cool and (abs(v_step) >= 1.0 or v_new_lvl):
+                    viop_event = "VIOP_ANI_HAREKET"
+                    sess = "AKŞAM SEANSI " if hm >= 19 * 60 else ""
+                    v_dir = "ANİ YÜKSELİŞ" if (v_step >= 1.0 or viop["pct"] > 0) else "ANİ DÜŞÜŞ"
+                    viop_label = f"VİOP {sess}{v_dir}"
+                    descs: list[str] = []
+                    if abs(v_step) >= 1.0:
+                        ss = "+" if v_step >= 0 else ""
+                        descs.append(f"Son ölçümde {ss}%{format_tr_num(v_step)} ani hareket")
+                    if v_new_lvl:
+                        descs.append(f"Günlük değişim {v_new_lvl} eşiğini geçti")
+                    viop_reason = " | ".join(descs)
+                    market_state["last_viop_move_ts"] = now_ts
+
+            market_state["last_viop_price"] = viop["price"]
+
+        if viop_event:
+            v_lines = [
+                f"Olay Türü: {viop_label}",
+                f"Kaynak: {viop['source']} (15 dk gecikmeli piyasa verisi)",
+                f"Veri Saati (TR): {today_str} {time_str}",
+                f"VİOP BIST 30 Vadeli ({viop['code']}): {format_tr_num(viop['price'])} puan ({v_sign}%{format_tr_num(viop['pct'])})",
+            ]
+            if viop_reason:
+                v_lines.append(f"Alarm Nedeni: {viop_reason}")
+            append_supporting_fx_lines(v_lines)
+            headlines = collect_related_bist_headlines(all_items, limit=5)
+            if headlines:
+                v_lines.append("\nGünün İlgili BIST/VİOP/Ekonomi Başlıkları (yalnızca ilgiliyse ve teyitliyse atıf yap, uydurma):")
+                v_lines.append(headlines)
+            sent_count += _send_market_draft(
+                tg_token,
+                tg_chat_id,
+                gemini_key,
+                gemini_models,
+                viop_label,
+                f"{viop['code']}: {format_tr_num(viop['price'])} ({v_sign}%{format_tr_num(viop['pct'])})",
+                v_lines,
+                viop["source"],
+                "https://www.bloomberght.com/borsa",
+                time_str,
+                today_str,
+            )
+
+    # --- B) BIST 100 Monitor (Opening 10:00-10:50, Sharp Moves 10:15-18:05, Closing 18:05-18:55 TR) ---
     if not xu100:
         print("[BIST/VİOP Monitör] XU100 verisi alınamadı.")
-        return market_state, 0
+        return market_state, sent_count
 
     sign = "+" if xu100["pct"] >= 0 else ""
 
-    # Initialize baseline on first ever run so we never fire a false alert on a closed holiday
     if market_state.get("baseline_price") is None:
         market_state["baseline_price"] = xu100["price"]
         market_state["last_bist100_price"] = xu100["price"]
         market_state["last_bist100_pct"] = round(xu100["pct"], 2)
 
-    hm = now_tr.hour * 60 + now_tr.minute
-
-    # Detect whether today is an active BIST trading session (auto-skips Turkish public holidays!)
     if not market_state.get("session_active"):
         baseline = float(market_state["baseline_price"])
         if xu100["date_str"] == today_str:
@@ -971,34 +1252,27 @@ def check_bist_viop_market_events(
             f"[BIST/VİOP Monitör] BIST 100={format_tr_num(xu100['price'])} ({sign}%{format_tr_num(xu100['pct'])}) "
             f"[{xu100['source']}] | seans henüz açılmadı veya tatil (referans={format_tr_num(market_state['baseline_price'])})"
         )
-        return market_state, 0
+        return market_state, sent_count
 
     event_type = ""
     event_label = ""
     move_reason = ""
 
-    # 1) BIST 100 Açılış (TR 10:00 - 10:50)
     if (10 * 60 <= hm <= 10 * 60 + 50) and not market_state.get("open_sent"):
         event_type = "ACILIS"
         event_label = "BIST 100 AÇILIŞ"
         market_state["open_sent"] = True
-
-    # 2) BIST 100 Kapanış (TR 18:05 - 18:55)
     elif (18 * 60 + 5 <= hm <= 18 * 60 + 55) and not market_state.get("close_sent"):
         event_type = "KAPANIS"
         event_label = "BIST 100 KAPANIŞ"
         market_state["close_sent"] = True
-
-    # 3) BIST 100 Seans İçi Ani Yükseliş / Ani Düşüş (TR 10:15 - 18:05)
     elif 10 * 60 + 15 <= hm <= 18 * 60 + 5:
         now_ts = int(time.time())
         last_alert_ts = int(market_state.get("last_move_alert_ts") or 0)
         cooldown_ok = (now_ts - last_alert_ts) >= 45 * 60
 
         prev_price = market_state.get("last_bist100_price")
-        step_pct = 0.0
-        if prev_price:
-            step_pct = ((xu100["price"] - float(prev_price)) / float(prev_price)) * 100.0
+        step_pct = ((xu100["price"] - float(prev_price)) / float(prev_price) * 100.0) if prev_price else 0.0
 
         crossed = list(market_state.get("crossed_levels") or [])
         newly_crossed = ""
@@ -1024,7 +1298,6 @@ def check_bist_viop_market_events(
             move_reason = " | ".join(parts_desc)
             market_state["last_move_alert_ts"] = now_ts
 
-    # Update latest tracked BIST 100 snapshot
     market_state["last_bist100_price"] = xu100["price"]
     market_state["last_bist100_pct"] = round(xu100["pct"], 2)
 
@@ -1034,14 +1307,14 @@ def check_bist_viop_market_events(
     )
 
     if not event_type:
-        return market_state, 0
+        return market_state, sent_count
 
     xu030 = bht.get("XU030")
     xbank = bht.get("XBANK")
 
     lines = [
         f"Olay Türü: {event_label}",
-        f"Kaynak: {xu100['source']} (15 dk gecikmeli piyasa verisi)",
+        f"Kaynak: {xu100['source']} + borsapy (15 dk gecikmeli piyasa verisi)",
         f"Veri Saati (TR): {today_str} {xu100['time_str']}",
         f"BIST 100 (XU100): {format_tr_num(xu100['price'])} puan ({sign}%{format_tr_num(xu100['pct'])})",
     ]
@@ -1053,41 +1326,30 @@ def check_bist_viop_market_events(
     if xbank:
         sb = "+" if xbank["pct"] >= 0 else ""
         lines.append(f"Bankacılık Endeksi (XBANK): {format_tr_num(xbank['price'])} puan ({sb}%{format_tr_num(xbank['pct'])})")
+    if viop:
+        vs = "+" if viop["pct"] >= 0 else ""
+        lines.append(f"VİOP BIST 30 Vadeli ({viop['code']}): {format_tr_num(viop['price'])} puan ({vs}%{format_tr_num(viop['pct'])})")
+    append_supporting_fx_lines(lines)
 
     headlines = collect_related_bist_headlines(all_items, limit=5)
     if headlines:
         lines.append("\nGünün İlgili BIST/VİOP/Ekonomi Başlıkları (yalnızca ilgiliyse ve teyitliyse atıf yap, uydurma):")
         lines.append(headlines)
 
-    data_packet = "\n".join(lines)
-    item = {
-        "source": f"BIST 100 & VİOP Monitörü ({event_label})",
-        "title": f"{event_label}: BIST 100 {format_tr_num(xu100['price'])} ({sign}%{format_tr_num(xu100['pct'])})",
-        "link": "https://www.bloomberght.com/borsa",
-        "published": f"{today_str} {xu100['time_str']} TR",
-        "summary": data_packet,
-    }
-
-    result = call_gemini(item, data_packet, gemini_key, gemini_models, manual_request=True)
-    if not result:
-        return market_state, 0
-
-    draft = (result.get("x_gonderisi") or "").strip()
-    if not draft:
-        return market_state, 0
-
-    header = (
-        f"[{event_label}] BIST 100: {format_tr_num(xu100['price'])} ({sign}%{format_tr_num(xu100['pct'])})\n"
-        f"{result.get('kisa_baslik', item['title'])}\n\n"
-        f"Kaynak: {xu100['source']} ({xu100['time_str']} TR)\n"
-        f"Aşağıdaki mesajı basılı tutup kopyalayarak X'te paylaşabilirsin:"
+    sent_count += _send_market_draft(
+        tg_token,
+        tg_chat_id,
+        gemini_key,
+        gemini_models,
+        event_label,
+        f"BIST 100: {format_tr_num(xu100['price'])} ({sign}%{format_tr_num(xu100['pct'])})",
+        lines,
+        xu100["source"],
+        "https://www.bloomberght.com/borsa",
+        xu100["time_str"],
+        today_str,
     )
-    if send_telegram(tg_token, tg_chat_id, header):
-        time.sleep(0.5)
-        send_telegram(tg_token, tg_chat_id, draft)
-        return market_state, 1
-
-    return market_state, 0
+    return market_state, sent_count
 
 
 def main() -> int:
@@ -1115,8 +1377,8 @@ def main() -> int:
         if inbox_handled:
             print(f"Telegram gelen kutusundan işlenen istek sayısı: {inbox_handled}")
 
-    all_items = fetch_all_items()
-    print(f"Toplam {len(all_items)} ham haber çekildi.")
+    all_items = fetch_all_items(skip_age_check=test_mode)
+    print(f"Toplam {len(all_items)} taze ham haber çekildi.")
 
     market_alerts = 0
     if not dry_run:
@@ -1179,7 +1441,7 @@ def main() -> int:
         durum = str(result.get("durum", "")).strip()
         print(f"  -> Sonuç: durum={durum}, puan={importance}, paylaş={should_post}")
 
-        if durum == "SPEK_RISKLI_HISSE":
+        if durum in ("SPEK_RISKLI_HISSE", "ESKI_HABER"):
             continue
 
         if should_post and importance >= min_score and draft:
