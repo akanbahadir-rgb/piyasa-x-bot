@@ -973,19 +973,31 @@ def fetch_borsapy_viop_and_fx() -> dict[str, Any]:
         print(f"[borsapy skip] {exc}")
         return snapshot
 
-    # 1) VIOP BIST 30 Index Futures (İş Yatırım via borsapy)
+    # 1) VIOP BIST 30 Active Front-Month Index Futures (İş Yatırım via borsapy)
     try:
         viop_client = bp.VIOP()
         df = getattr(viop_client, "index_futures", None)
         if df is not None and len(df) > 0:
             rows = df.to_dict(orient="records") if hasattr(df, "to_dict") else []
+            xu030_rows = [
+                r
+                for r in rows
+                if str(r.get("code") or "").upper().startswith("F_XU030")
+            ]
+            if not xu030_rows:
+                xu030_rows = [
+                    r
+                    for r in rows
+                    if "XU030" in " ".join(str(v) for v in r.values()).upper()
+                    and not str(r.get("code") or "").upper().endswith("N1")
+                ]
             chosen = None
-            for row in rows:
-                joined = " ".join(str(v) for v in row.values()).upper()
-                if "XU030" in joined or "BIST 30" in joined or "X030" in joined:
-                    chosen = row
-                    break
-            if chosen is None and rows:
+            if xu030_rows:
+                chosen = max(
+                    xu030_rows,
+                    key=lambda r: _extract_numeric(r, ("volume_qty", "volume_tl", "volume")) or 0.0,
+                )
+            elif rows:
                 chosen = rows[0]
             if chosen:
                 price = _extract_numeric(
@@ -996,17 +1008,10 @@ def fetch_borsapy_viop_and_fx() -> dict[str, Any]:
                     chosen,
                     ("change_pct", "change_percent", "pct_change", "daily_change_pct", "change", "degisim", "fark_yuzde"),
                 )
-                code = ""
-                for ck in ("code", "symbol", "contract", "kod", "sembol", "name"):
-                    for rk, rv in chosen.items():
-                        if str(rk).lower() == ck and rv:
-                            code = str(rv).strip()
-                            break
-                    if code:
-                        break
+                code = str(chosen.get("code") or chosen.get("contract") or "VİOP BIST 30").strip()
                 if price is not None:
                     snapshot["viop"] = {
-                        "code": code or "VİOP BIST 30",
+                        "code": code,
                         "price": price,
                         "pct": pct if pct is not None else 0.0,
                         "source": "borsapy / İş Yatırım",
@@ -1021,7 +1026,6 @@ def fetch_borsapy_viop_and_fx() -> dict[str, Any]:
         ("USD", "Dolar/TL"),
         ("EUR", "Euro/TL"),
         ("gram-altin", "Gram Altın (TL)"),
-        ("ons-altin", "Ons Altın (USD)"),
         ("XAG-USD", "Ons Gümüş (USD)"),
         ("BRENT", "Brent Petrol (USD)"),
     )
@@ -1030,6 +1034,10 @@ def fetch_borsapy_viop_and_fx() -> dict[str, Any]:
             cur = bp.FX(sym).current
             price = _extract_numeric(cur, ("last", "selling", "buying", "price", "close"))
             pct = _extract_numeric(cur, ("change_percent", "change_pct", "change", "daily_change"))
+            if pct is None and price is not None:
+                open_px = _extract_numeric(cur, ("open",))
+                if open_px and open_px > 0:
+                    pct = ((price - open_px) / open_px) * 100.0
             if price is not None:
                 snapshot["fx"][sym] = {
                     "label": label,
@@ -1048,7 +1056,7 @@ def fetch_borsapy_viop_and_fx() -> dict[str, Any]:
         v = snapshot["viop"]
         vs = "+" if v["pct"] >= 0 else ""
         parts.append(f"VİOP({v['code']})={format_tr_num(v['price'])} ({vs}%{format_tr_num(v['pct'])})")
-    for sym in ("USD", "gram-altin", "ons-altin", "BRENT"):
+    for sym in ("USD", "EUR", "gram-altin", "XAG-USD", "BRENT"):
         if sym in snapshot["fx"]:
             f = snapshot["fx"][sym]
             parts.append(f"{f['label']}={format_tr_num(f['price'])}")
@@ -1145,7 +1153,7 @@ def check_bist_viop_market_events(
     sent_count = 0
 
     def append_supporting_fx_lines(lines: list[str]) -> None:
-        for sym in ("USD", "EUR", "gram-altin", "ons-altin", "XAG-USD", "BRENT"):
+        for sym in ("USD", "EUR", "gram-altin", "XAG-USD", "BRENT"):
             f = fx_map.get(sym)
             if f:
                 pct_part = ""
@@ -1393,18 +1401,6 @@ def main() -> int:
             x = bht["XU100"]
             s = "+" if x["pct"] >= 0 else ""
             print(f"[DRY-RUN Bloomberg HT] BIST 100={format_tr_num(x['price'])} ({s}%{format_tr_num(x['pct'])})")
-        try:
-            import borsapy as bp  # type: ignore
-
-            vdf = bp.VIOP().index_futures
-            print("[DRY-RUN VIOP RAW]", vdf.to_dict(orient="records") if hasattr(vdf, "to_dict") else vdf)
-            for test_sym in ("USD", "EUR", "gram-altin", "ons-altin", "XAU-USD", "XAG-USD", "BRENT"):
-                try:
-                    print(f"[DRY-RUN FX {test_sym}]", bp.FX(test_sym).current)
-                except Exception as fexc:
-                    print(f"[DRY-RUN FX {test_sym} ERR]", fexc)
-        except Exception as bexc:
-            print("[DRY-RUN borsapy ERR]", bexc)
         fetch_borsapy_viop_and_fx()
     else:
         market_state, market_alerts = check_bist_viop_market_events(
