@@ -197,7 +197,7 @@ def fetch_article_details(url: str) -> dict[str, str]:
             empty["error"] = "HTML değil"
             return empty
 
-        soup = BeautifulSoup(resp.text, "html.parser")
+        soup = BeautifulSoup(resp.content, "html.parser")
 
         og_title = soup.find("meta", property="og:title")
         title = ""
