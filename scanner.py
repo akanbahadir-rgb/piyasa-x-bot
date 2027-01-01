@@ -187,6 +187,12 @@ NOISE_KEYWORDS = [
     "patlayacak hisse",
     "borsa tüyosu",
     "yakın izleme pazarı",
+    "aktüel",
+    "bütçe dostu",
+    "a101",
+    "bim iki farklı",
+    "katalog",
+    "indirimli ürünler",
 ]
 
 
@@ -1354,7 +1360,7 @@ def check_bist_viop_market_events(
 
 def main() -> int:
     test_mode = os.getenv("TEST_MODE", "").lower() in ("1", "true", "yes") or "--test" in sys.argv
-    dry_run = "--dry-run" in sys.argv
+    dry_run = os.getenv("DRY_RUN", "").lower() in ("1", "true", "yes") or "--dry-run" in sys.argv
 
     gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
     tg_token = os.getenv("TELEGRAM_TOKEN", "").strip()
@@ -1381,7 +1387,14 @@ def main() -> int:
     print(f"Toplam {len(all_items)} taze ham haber çekildi.")
 
     market_alerts = 0
-    if not dry_run:
+    if dry_run:
+        bht = fetch_bloomberght_bist_all()
+        if bht.get("XU100"):
+            x = bht["XU100"]
+            s = "+" if x["pct"] >= 0 else ""
+            print(f"[DRY-RUN Bloomberg HT] BIST 100={format_tr_num(x['price'])} ({s}%{format_tr_num(x['pct'])})")
+        fetch_borsapy_viop_and_fx()
+    else:
         market_state, market_alerts = check_bist_viop_market_events(
             tg_token, tg_chat_id, gemini_key, gemini_models, all_items, market_state
         )
@@ -1394,7 +1407,7 @@ def main() -> int:
         if h in batch_hashes:
             continue
         batch_hashes.add(h)
-        if (not test_mode) and (h in seen_set):
+        if (not test_mode) and (not dry_run) and (h in seen_set):
             continue
         score = local_priority_score(item)
         if score >= 0:
