@@ -11,7 +11,7 @@ import os
 import re
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -23,6 +23,7 @@ from bs4 import BeautifulSoup
 from prompt import SYSTEM_PROMPT
 
 STATE_PATH = Path(__file__).parent / "state" / "seen.json"
+TR_TZ = timezone(timedelta(hours=3))
 MAX_SEEN = 600
 MAX_AI_CALLS = 5
 MAX_ALERTS_PER_RUN = 2
@@ -42,6 +43,10 @@ RSS_FEEDS: list[tuple[str, str]] = [
     ("Investing TR Ekonomi", "https://tr.investing.com/rss/news_14.rss"),
     ("Investing TR Borsa", "https://tr.investing.com/rss/news_25.rss"),
     ("Investing TR Emtia", "https://tr.investing.com/rss/news_11.rss"),
+    (
+        "VİOP / BIST 30 Vadeli",
+        'https://news.google.com/rss/search?q=(VİOP+OR+"BIST+30+vadeli"+OR+"akşam+seansı"+OR+"devre+kesici")+(açılış+OR+kapanış+OR+yükseliş+OR+düşüş+OR+başladı+OR+tamamladı)+when:1d&hl=tr&gl=TR&ceid=TR:tr',
+    ),
     (
         "ForInvest",
         "https://news.google.com/rss/search?q=site:foreks.com+when:1d&hl=tr&gl=TR&ceid=TR:tr",
@@ -95,6 +100,11 @@ PRIORITY_KEYWORDS = [
     "rezerv",
     "yabancı",
     "viop",
+    "vıop",
+    "akşam seansı",
+    "devre kesici",
+    "bist 100",
+    "bist 30",
     "bist",
     "fed",
     "faiz",
@@ -144,22 +154,27 @@ NOISE_KEYWORDS = [
 ]
 
 
-def load_state() -> tuple[list[str], int]:
+def load_state() -> tuple[list[str], int, dict[str, Any]]:
     if not STATE_PATH.exists():
-        return [], 0
+        return [], 0, {}
     try:
         data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
-        return list(data.get("seen", [])), int(data.get("last_update_id", 0) or 0)
+        market = data.get("market") if isinstance(data.get("market"), dict) else {}
+        return list(data.get("seen", [])), int(data.get("last_update_id", 0) or 0), market
     except Exception:
-        return [], 0
+        return [], 0, {}
 
 
-def save_state(seen: list[str], last_update_id: int) -> None:
+def save_state(seen: list[str], last_update_id: int, market: dict[str, Any]) -> None:
     STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
     trimmed = seen[-MAX_SEEN:]
     STATE_PATH.write_text(
         json.dumps(
-            {"seen": trimmed, "last_update_id": last_update_id},
+            {
+                "seen": trimmed,
+                "last_update_id": last_update_id,
+                "market": market,
+            },
             ensure_ascii=False,
             indent=2,
         )
@@ -373,6 +388,11 @@ def local_priority_score(item: dict[str, str]) -> int:
         score -= 2
     if item["source"] in ("Bloomberg HT", "CNBC-e", "Investing TR Borsa", "Investing TR Ekonomi"):
         score += 2
+    if any(
+        k in text
+        for k in ("viop", "vıop", "akşam seansı", "devre kesici", "bist 100 güne", "bist 100 günü")
+    ):
+        score += 4
     for kw in PRIORITY_KEYWORDS:
         if kw in text:
             score += 2
@@ -712,6 +732,256 @@ def process_telegram_inbox(
     return new_last_id, handled
 
 
+def format_tr_num(value: float | None, decimals: int = 2) -> str:
+    if value is None:
+        return "-"
+    formatted = f"{value:,.{decimals}f}"
+    return formatted.replace(",", "_").replace(".", ",").replace("_", ".")
+
+
+def fetch_yahoo_quote(symbol: str) -> dict[str, Any] | None:
+    """Fetches latest verified market quote from Yahoo Finance chart API (~15m delayed for BIST)."""
+    for host in ("query2.finance.yahoo.com", "query1.finance.yahoo.com"):
+        url = f"https://{host}/v8/finance/chart/{symbol}"
+        try:
+            resp = requests.get(
+                url,
+                headers=HEADERS,
+                params={"interval": "5m", "range": "1d"},
+                timeout=10,
+            )
+            if resp.status_code != 200:
+                continue
+            result_list = resp.json().get("chart", {}).get("result") or []
+            if not result_list:
+                continue
+            chart = result_list[0]
+            meta = chart.get("meta") or {}
+            price = meta.get("regularMarketPrice")
+            prev_close = meta.get("chartPreviousClose") or meta.get("previousClose")
+            market_ts = meta.get("regularMarketTime")
+            if not price or not prev_close or not market_ts:
+                continue
+
+            price_f = float(price)
+            prev_f = float(prev_close)
+            pct = ((price_f - prev_f) / prev_f) * 100.0
+            open_val = meta.get("regularMarketOpen")
+            if open_val is None:
+                opens = (
+                    (chart.get("indicators", {}).get("quote") or [{}])[0].get("open")
+                    or []
+                )
+                for o in opens:
+                    if o is not None:
+                        open_val = float(o)
+                        break
+
+            dt_tr = datetime.fromtimestamp(int(market_ts), tz=TR_TZ)
+            return {
+                "symbol": symbol,
+                "price": price_f,
+                "prev_close": prev_f,
+                "open": float(open_val) if open_val is not None else None,
+                "day_high": float(meta["regularMarketDayHigh"]) if meta.get("regularMarketDayHigh") else None,
+                "day_low": float(meta["regularMarketDayLow"]) if meta.get("regularMarketDayLow") else None,
+                "pct": pct,
+                "dt_tr": dt_tr,
+                "date_str": dt_tr.strftime("%Y-%m-%d"),
+                "time_str": dt_tr.strftime("%H:%M"),
+            }
+        except Exception:
+            continue
+    return None
+
+
+def collect_related_bist_headlines(all_items: list[dict[str, str]], limit: int = 5) -> str:
+    relevant: list[str] = []
+    seen_titles: set[str] = set()
+    for it in all_items:
+        text = f"{it['title']} {it['summary']}".lower()
+        if any(k in text for k in ("bist", "borsa", "viop", "vıop", "banka", "tcmb", "enflasyon", "kap", "hisse", "faiz")):
+            title = it["title"].strip()
+            if title and title not in seen_titles:
+                seen_titles.add(title)
+                relevant.append(f"- ({it['source']}) {title}")
+                if len(relevant) >= limit:
+                    break
+    return "\n".join(relevant)
+
+
+def check_bist_viop_market_events(
+    tg_token: str,
+    tg_chat_id: str,
+    gemini_key: str,
+    gemini_models: list[str],
+    all_items: list[dict[str, str]],
+    market_state: dict[str, Any],
+) -> tuple[dict[str, Any], int]:
+    """Monitors BIST 100 opening, sharp intraday moves, and closing using verified Yahoo Finance quotes."""
+    now_tr = datetime.now(TR_TZ)
+    today_str = now_tr.strftime("%Y-%m-%d")
+
+    if market_state.get("date") != today_str:
+        market_state = {
+            "date": today_str,
+            "open_sent": False,
+            "close_sent": False,
+            "last_bist100_price": None,
+            "last_bist100_pct": None,
+            "last_move_alert_ts": 0,
+            "crossed_levels": [],
+        }
+
+    # Skip weekends cleanly (BIST closed Sat/Sun)
+    if now_tr.weekday() >= 5:
+        return market_state, 0
+
+    xu100 = fetch_yahoo_quote("XU100.IS")
+    if not xu100:
+        print("[BIST/VİOP Monitör] XU100.IS verisi alınamadı.")
+        return market_state, 0
+
+    sign = "+" if xu100["pct"] >= 0 else ""
+    if xu100["date_str"] != today_str:
+        print(
+            f"[BIST/VİOP Monitör] BIST 100={format_tr_num(xu100['price'])} ({sign}%{format_tr_num(xu100['pct'])}), "
+            f"veri_tarihi={xu100['date_str']} (bugün {today_str} için seans henüz açılmadı veya tatil)"
+        )
+        return market_state, 0
+
+    hm = now_tr.hour * 60 + now_tr.minute
+    event_type = ""
+    event_label = ""
+    move_reason = ""
+
+    # 1) BIST 100 Açılış (TR 10:00 - 10:45)
+    if (10 * 60 <= hm <= 10 * 60 + 45) and not market_state.get("open_sent"):
+        event_type = "ACILIS"
+        event_label = "BIST 100 AÇILIŞ"
+        market_state["open_sent"] = True
+
+    # 2) BIST 100 Kapanış (TR 18:05 - 18:55)
+    elif (18 * 60 + 5 <= hm <= 18 * 60 + 55) and not market_state.get("close_sent"):
+        event_type = "KAPANIS"
+        event_label = "BIST 100 KAPANIŞ"
+        market_state["close_sent"] = True
+
+    # 3) BIST 100 Seans İçi Ani Yükseliş / Ani Düşüş (TR 10:15 - 18:05)
+    elif 10 * 60 + 15 <= hm <= 18 * 60 + 5:
+        now_ts = int(time.time())
+        last_alert_ts = int(market_state.get("last_move_alert_ts") or 0)
+        cooldown_ok = (now_ts - last_alert_ts) >= 45 * 60
+
+        prev_price = market_state.get("last_bist100_price")
+        step_pct = 0.0
+        if prev_price:
+            step_pct = ((xu100["price"] - float(prev_price)) / float(prev_price)) * 100.0
+
+        crossed = list(market_state.get("crossed_levels") or [])
+        newly_crossed = ""
+        for level in (2, 3, 4, 5):
+            if xu100["pct"] >= level and f"+{level}" not in crossed:
+                newly_crossed = f"+%{level}"
+                crossed.append(f"+{level}")
+            elif xu100["pct"] <= -level and f"-{level}" not in crossed:
+                newly_crossed = f"-%{level}"
+                crossed.append(f"-{level}")
+        market_state["crossed_levels"] = crossed
+
+        if cooldown_ok and (abs(step_pct) >= 1.0 or newly_crossed):
+            event_type = "ANI_HAREKET"
+            direction = "ANİ YÜKSELİŞ" if (step_pct >= 1.0 or xu100["pct"] > 0) else "ANİ DÜŞÜŞ"
+            event_label = f"BIST 100 {direction}"
+            parts_desc: list[str] = []
+            if abs(step_pct) >= 1.0:
+                s_sign = "+" if step_pct >= 0 else ""
+                parts_desc.append(f"Son ölçümde {s_sign}%{format_tr_num(step_pct)} ani hareket")
+            if newly_crossed:
+                parts_desc.append(f"Günlük değişim {newly_crossed} eşiğini geçti")
+            move_reason = " | ".join(parts_desc)
+            market_state["last_move_alert_ts"] = now_ts
+
+    # Update latest tracked BIST 100 snapshot
+    market_state["last_bist100_price"] = xu100["price"]
+    market_state["last_bist100_pct"] = round(xu100["pct"], 2)
+
+    print(
+        f"[BIST/VİOP Monitör] BIST 100={format_tr_num(xu100['price'])} ({sign}%{format_tr_num(xu100['pct'])}) "
+        f"@ {xu100['time_str']} TR | tetiklenen={event_type or 'yok'}"
+    )
+
+    if not event_type:
+        return market_state, 0
+
+    # Fetch supporting verified quotes only when an alert actually fires
+    xu030 = fetch_yahoo_quote("XU030.IS")
+    usdtry = fetch_yahoo_quote("USDTRY=X")
+    gold = fetch_yahoo_quote("GC=F")
+    brent = fetch_yahoo_quote("BZ=F")
+
+    lines = [
+        f"Olay Türü: {event_label}",
+        f"Veri Saati (TR): {xu100['date_str']} {xu100['time_str']} (Yahoo Finance ~15 dk gecikmeli piyasa verisi)",
+        f"BIST 100 (XU100): {format_tr_num(xu100['price'])} puan ({sign}%{format_tr_num(xu100['pct'])})",
+        f"BIST 100 Önceki Kapanış: {format_tr_num(xu100['prev_close'])} puan",
+    ]
+    if xu100["open"] is not None:
+        lines.append(f"BIST 100 Açılış: {format_tr_num(xu100['open'])} puan")
+    if xu100["day_low"] is not None and xu100["day_high"] is not None:
+        lines.append(
+            f"BIST 100 Gün İçi Aralık: {format_tr_num(xu100['day_low'])} - {format_tr_num(xu100['day_high'])}"
+        )
+    if move_reason:
+        lines.append(f"Alarm Nedeni: {move_reason}")
+    if xu030:
+        s30 = "+" if xu030["pct"] >= 0 else ""
+        lines.append(f"BIST 30 (XU030): {format_tr_num(xu030['price'])} puan ({s30}%{format_tr_num(xu030['pct'])})")
+    if usdtry:
+        lines.append(f"Dolar/TL: {format_tr_num(usdtry['price'], 2)}")
+    if gold:
+        sg = "+" if gold["pct"] >= 0 else ""
+        lines.append(f"Ons Altın: {format_tr_num(gold['price'], 1)} dolar ({sg}%{format_tr_num(gold['pct'])})")
+    if brent:
+        sb = "+" if brent["pct"] >= 0 else ""
+        lines.append(f"Brent Petrol: {format_tr_num(brent['price'], 2)} dolar ({sb}%{format_tr_num(brent['pct'])})")
+
+    headlines = collect_related_bist_headlines(all_items, limit=5)
+    if headlines:
+        lines.append("\nGünün İlgili BIST/VİOP/Ekonomi Başlıkları (yalnızca ilgiliyse ve teyitliyse atıf yap, uydurma):")
+        lines.append(headlines)
+
+    data_packet = "\n".join(lines)
+    item = {
+        "source": f"BIST 100 & VİOP Monitörü ({event_label})",
+        "title": f"{event_label}: BIST 100 {format_tr_num(xu100['price'])} ({sign}%{format_tr_num(xu100['pct'])})",
+        "link": "https://finance.yahoo.com/quote/XU100.IS",
+        "published": f"{xu100['date_str']} {xu100['time_str']} TR",
+        "summary": data_packet,
+    }
+
+    result = call_gemini(item, data_packet, gemini_key, gemini_models, manual_request=True)
+    if not result:
+        return market_state, 0
+
+    draft = (result.get("x_gonderisi") or "").strip()
+    if not draft:
+        return market_state, 0
+
+    header = (
+        f"[{event_label}] BIST 100: {format_tr_num(xu100['price'])} ({sign}%{format_tr_num(xu100['pct'])})\n"
+        f"{result.get('kisa_baslik', item['title'])}\n\n"
+        f"Veri Saati: {xu100['time_str']} TR\n"
+        f"Aşağıdaki mesajı basılı tutup kopyalayarak X'te paylaşabilirsin:"
+    )
+    if send_telegram(tg_token, tg_chat_id, header):
+        time.sleep(0.5)
+        send_telegram(tg_token, tg_chat_id, draft)
+        return market_state, 1
+
+    return market_state, 0
+
+
 def main() -> int:
     test_mode = os.getenv("TEST_MODE", "").lower() in ("1", "true", "yes") or "--test" in sys.argv
     dry_run = "--dry-run" in sys.argv
@@ -724,7 +994,7 @@ def main() -> int:
         print("HATA: GEMINI_API_KEY, TELEGRAM_TOKEN ve TELEGRAM_CHAT_ID Secrets tanımlı olmalı.")
         return 1
 
-    seen_list, last_update_id = load_state()
+    seen_list, last_update_id, market_state = load_state()
     seen_set = set(seen_list)
     first_boot = len(seen_list) == 0
 
@@ -739,6 +1009,12 @@ def main() -> int:
 
     all_items = fetch_all_items()
     print(f"Toplam {len(all_items)} ham haber çekildi.")
+
+    market_alerts = 0
+    if not dry_run:
+        market_state, market_alerts = check_bist_viop_market_events(
+            tg_token, tg_chat_id, gemini_key, gemini_models, all_items, market_state
+        )
 
     # Deduplicate inside this batch and against seen.json
     fresh_items: list[tuple[int, str, dict[str, str]]] = []
@@ -770,7 +1046,7 @@ def main() -> int:
 
     if not fresh_items:
         print("Yeni kayda değer haber yok.")
-        save_state(seen_list, last_update_id)
+        save_state(seen_list, last_update_id, market_state)
         return 0
 
     max_calls = 5 if test_mode else (2 if first_boot else MAX_AI_CALLS)
@@ -808,15 +1084,15 @@ def main() -> int:
                 send_telegram(tg_token, tg_chat_id, draft)
                 alerts_sent += 1
 
-    if test_mode and alerts_sent == 0:
+    if test_mode and (alerts_sent + market_alerts) == 0:
         send_telegram(
             tg_token,
             tg_chat_id,
             "Test tamamlandı: Bot kaynakları taradı ancak şu an 5/10 üstü yeni piyasa haberi çıkmadı. Piyasalar açıldığında önemli haberler otomatik düşecek.",
         )
 
-    save_state(seen_list, last_update_id)
-    print(f"Tamamlandı. Telegram'a gönderilen taslak sayısı: {alerts_sent}")
+    save_state(seen_list, last_update_id, market_state)
+    print(f"Tamamlandı. Telegram'a gönderilen taslak sayısı: {alerts_sent + market_alerts}")
     return 0
 
 
