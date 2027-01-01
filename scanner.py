@@ -1393,6 +1393,18 @@ def main() -> int:
             x = bht["XU100"]
             s = "+" if x["pct"] >= 0 else ""
             print(f"[DRY-RUN Bloomberg HT] BIST 100={format_tr_num(x['price'])} ({s}%{format_tr_num(x['pct'])})")
+        try:
+            import borsapy as bp  # type: ignore
+
+            vdf = bp.VIOP().index_futures
+            print("[DRY-RUN VIOP RAW]", vdf.to_dict(orient="records") if hasattr(vdf, "to_dict") else vdf)
+            for test_sym in ("USD", "EUR", "gram-altin", "ons-altin", "XAU-USD", "XAG-USD", "BRENT"):
+                try:
+                    print(f"[DRY-RUN FX {test_sym}]", bp.FX(test_sym).current)
+                except Exception as fexc:
+                    print(f"[DRY-RUN FX {test_sym} ERR]", fexc)
+        except Exception as bexc:
+            print("[DRY-RUN borsapy ERR]", bexc)
         fetch_borsapy_viop_and_fx()
     else:
         market_state, market_alerts = check_bist_viop_market_events(
