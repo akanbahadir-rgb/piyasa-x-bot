@@ -445,11 +445,16 @@ MAX_INBOX_PER_RUN = 5
 
 
 def clean_draft_text(text: str) -> str:
-    """Removes stray standalone bottom ticker/hashtag lines and accidental markdown."""
+    """Fixes accidental (%TICKER) typos, strips accidental markdown, em-dashes, and stray bottom tags."""
     cleaned = (text or "").strip()
     if not cleaned:
         return ""
     cleaned = cleaned.replace("—", " - ")
+    # Fix model typo like (%NVDA) -> ($NVDA) without touching percentages like (%28)
+    cleaned = re.sub(r"\(%([A-Z]{1,6})\)", r"($\1)", cleaned)
+    # Strip accidental Markdown bold/headers if a fallback model emits them
+    cleaned = re.sub(r"\*\*(.+?)\*\*", r"\1", cleaned)
+    cleaned = re.sub(r"(?m)^#{1,4}\s+", "", cleaned)
     lines = cleaned.splitlines()
     while lines:
         last = lines[-1].strip()
