@@ -1,0 +1,58 @@
+name: 7/24 Piyasa X Tarama Botu
+
+on:
+  schedule:
+    # Her 15 dakikada bir 7/24 otomatik tarama (UTC)
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      test_mode:
+        description: "Test modu (Telegram'a hemen onay + 1 örnek taslak atar)"
+        required: false
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: piyasa-x-scan
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Depoyu indir
+        uses: actions/checkout@v4
+
+      - name: Python 3.12 kur
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Paketleri yükle
+        run: pip install -r requirements.txt
+
+      - name: Haberleri tara ve Telegram'a gönder
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TEST_MODE: ${{ github.event.inputs.test_mode || 'false' }}
+        run: python scanner.py
+
+      - name: Okunan haber hafızasını kaydet
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet state/seen.json; then
+            git add state/seen.json
+            git commit -m "chore: update seen news state"
+            git pull --rebase
+            git push
+          fi
