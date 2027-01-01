@@ -139,7 +139,24 @@
     "e12ace95efbba4ef",
     "dc8eb21812b15886",
     "5bbcc58790d54faf",
-    "a0e2cd6dcfb72b31"
+    "a0e2cd6dcfb72b31",
+    "9087d48145157ff7",
+    "4b3793ec3213c89e",
+    "893b575f67d8666c",
+    "a5501c28ceb2bfa7",
+    "82ce8ba8eae39f7a",
+    "45cb5f7a686411ca",
+    "77e2658ebdbd2922",
+    "b861d805d0deded8"
   ],
-  "last_update_id": 0
+  "last_update_id": 0,
+  "market": {
+    "date": "2027-01-01",
+    "open_sent": false,
+    "close_sent": false,
+    "last_bist100_price": null,
+    "last_bist100_pct": null,
+    "last_move_alert_ts": 0,
+    "crossed_levels": []
+  }
 }
