@@ -1,8 +1,5 @@
 {
   "seen": [
-    "f403a709a8f26a58",
-    "b6ec88b9faee3c2b",
-    "02ddb6481472b577",
     "ebba828467a4ecc3",
     "f11a16b377b7fc50",
     "da4048debb10fd77",
@@ -564,7 +561,45 @@
     "7fef142b89c1f7d8",
     "u:36d50a146453d8",
     "u:d0b1353b386805",
-    "u:0afc169643bf79"
+    "u:0afc169643bf79",
+    "u:54565cbe9c5250",
+    "222f9fb3c0065dc6",
+    "00d2ea6bb44dd59b",
+    "54449e5251ad5309",
+    "55c65a2b874884aa",
+    "u:839949ff3ed53b",
+    "0e9c709ad077580f",
+    "d2230b5c7da5ae60",
+    "u:7f8ca9637d351c",
+    "32f1bb5996dda446",
+    "u:18f0fc3bd38c5e",
+    "0fd7809738c72199",
+    "fdab11cbabcebc2f",
+    "d751f336994f9923",
+    "u:9953f3b0d56bae",
+    "u:65ec664d3d25f2",
+    "u:c503ed8061c5c8",
+    "b285d0072fe69f4a",
+    "55727bec0363ede8",
+    "u:6366104273bb02",
+    "cd419099d13f71e8",
+    "u:44707b3c7b5741",
+    "u:c927e56088f5af",
+    "u:a98565518b65a4",
+    "bec62334069a392b",
+    "7f8c12725a427dc6",
+    "e1e6a29f659127d3",
+    "b8321d53559a2cf4",
+    "u:feca7c3e238d57",
+    "u:2b86e72af327d9",
+    "u:6caf18d4dd4284",
+    "u:4af760853e3099",
+    "a5e2b658ba4f2f51",
+    "a77623e3607a1ed9",
+    "u:89d295656e28f1",
+    "u:93483cb380ddb1",
+    "u:f2cd4e6960676a",
+    "b8ea0b7818405d0b"
   ],
   "last_update_id": 350544372,
   "market": {
@@ -590,6 +625,31 @@
           "petrol",
           "savas",
           "tirman"
+        ]
+      },
+      {
+        "ts": 1798883456,
+        "title": "Türk tekstilinde yaprak dökümü: Bir fabrika daha kapanıyor",
+        "tokens": [
+          "dokumu",
+          "fabrik",
+          "kapani",
+          "teksti",
+          "turk",
+          "yaprak"
+        ]
+      },
+      {
+        "ts": 1798883540,
+        "title": "Rusya ile Ukrayna arasındaki geçici ateşkes sona erdi",
+        "tokens": [
+          "arasin",
+          "ateske",
+          "erdi",
+          "gecici",
+          "rusya",
+          "sona",
+          "ukrayn"
         ]
       }
     ]
