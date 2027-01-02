@@ -193,7 +193,81 @@ NOISE_KEYWORDS = [
     "bim iki farklı",
     "katalog",
     "indirimli ürünler",
+    "siren sesleri",
+    "sığınaklara",
+    "etik kurul",
+    "sağlık araştırmaları",
+    "hedef alınan üst düzey",
+    "hedef alınan iranlı",
+    "suikast girişimi iddiası",
+    "öldürüldü iddiası",
 ]
+
+TR_WEEKDAYS = ("Pazartesi", "Salı", "Çarşamba", "Perşembe", "Cuma", "Cumartesi", "Pazar")
+TR_FIXED_HOLIDAYS = {(1, 1), (4, 23), (5, 1), (5, 19), (7, 15), (8, 30), (10, 29)}
+
+TOPIC_STOPWORDS = {
+    "ve", "veya", "ile", "icin", "için", "daha", "son", "dakika", "yeni", "ilk", "bu", "bir",
+    "de", "da", "mi", "mu", "ne", "nasil", "nasıl", "gore", "göre", "sonra", "once", "önce",
+    "kadar", "olan", "oldu", "olacak", "etti", "edildi", "yapti", "yaptı", "acikladi", "açıkladı",
+    "duyurdu", "geldi", "gecti", "geçti", "karsi", "karşı", "yonelik", "yönelik", "ardindan", "ardından",
+    "the", "and", "for", "with", "from", "that", "this", "after", "into", "over", "says", "said",
+}
+
+DISTINCT_MARKET_TRIGGERS = (
+    "tanker", "petrol", "brent", "hürmüz", "hurmuz", "100 dolar", "hava sahası", "hava sahasi",
+    "bist", "viop", "vıop", "faiz", "enflasyon", "tüfe", "tufe", "tcmb", "fed", "altın", "altin",
+    "dolar", "kap", "bilanço", "bilanco", "hedef fiyat", "geri alım", "geri alim", "temettü", "vbts",
+)
+
+TOPIC_COOLDOWN_SECONDS = 3 * 3600
+
+
+def compute_max_news_age_hours(now_tr: datetime) -> int:
+    """Computes freshness window anchored to the latest trading day (son işlem günü)."""
+    cursor = now_tr.date()
+    is_trading_day_open = (
+        cursor.weekday() < 5
+        and (cursor.month, cursor.day) not in TR_FIXED_HOLIDAYS
+        and (now_tr.hour * 60 + now_tr.minute) >= 10 * 60
+    )
+    if is_trading_day_open:
+        return MAX_NEWS_AGE_HOURS
+
+    check_day = cursor - timedelta(days=1)
+    for _ in range(10):
+        if check_day.weekday() < 5 and (check_day.month, check_day.day) not in TR_FIXED_HOLIDAYS:
+            break
+        check_day -= timedelta(days=1)
+
+    start_of_last_session = datetime(check_day.year, check_day.month, check_day.day, 0, 0, tzinfo=TR_TZ)
+    hours_since_last_session = int((now_tr - start_of_last_session).total_seconds() // 3600) + 12
+    return max(MAX_NEWS_AGE_HOURS, min(hours_since_last_session, 168))
+
+
+def build_market_status_context(now_tr: datetime) -> str:
+    """Returns exact Turkish weekday and live market open/closed context to prevent closed-market hallucinations."""
+    day_name = TR_WEEKDAYS[now_tr.weekday()]
+    date_part = f"{now_tr.strftime('%Y-%m-%d')} {day_name} {now_tr.strftime('%H:%M')} TR"
+    is_weekend = now_tr.weekday() >= 5
+    is_holiday = (now_tr.month, now_tr.day) in TR_FIXED_HOLIDAYS
+    hm = now_tr.hour * 60 + now_tr.minute
+
+    if is_weekend or is_holiday:
+        kind = "HAFTA SONU" if is_weekend else "RESMÎ TATİL"
+        return (
+            f"{date_part} | Piyasa Durumu: {kind} — BIST, VİOP, ABD/Avrupa/Asya borsaları, "
+            f"Brent petrol ve ons altın şu an KAPALI (sadece kripto 7/24 açık). "
+            f"Kapalı piyasayı 'bu sabah hareketleniyor / ilk tepki görülüyor / seans açılıyor' gibi yazmak KESİNLİKLE YASAK; "
+            f"Pazartesi açılışına veya son işlem günü kapanışına açık atıf yap."
+        )
+    if 10 * 60 <= hm < 18 * 60 + 10:
+        return f"{date_part} | Piyasa Durumu: BIST ve VİOP gündüz seansı AÇIK."
+    if 9 * 60 + 30 <= hm < 10 * 60:
+        return f"{date_part} | Piyasa Durumu: VİOP sabah seansı AÇIK, BIST 100 saat 10:00 açılışını bekliyor."
+    if 19 * 60 <= hm < 23 * 60:
+        return f"{date_part} | Piyasa Durumu: BIST spot KAPALI, VİOP akşam seansı ve ABD piyasaları AÇIK."
+    return f"{date_part} | Piyasa Durumu: BIST ve VİOP şu an KAPALI."
 
 
 def load_state() -> tuple[list[str], int, dict[str, Any]]:
@@ -225,10 +299,61 @@ def save_state(seen: list[str], last_update_id: int, market: dict[str, Any]) -> 
     )
 
 
+def canonical_url(url: str) -> str:
+    cleaned = (url or "").strip()
+    if not cleaned:
+        return ""
+    parsed = urlparse(cleaned)
+    if "news.google.com" in parsed.netloc:
+        return cleaned
+    return f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/").lower()
+
+
 def item_hash(title: str, url: str) -> str:
     norm_title = re.sub(r"\s+", " ", title.strip().lower())
-    raw = f"{norm_title}|{url.strip()}"
+    raw = f"{norm_title}|{canonical_url(url)}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def url_hash(url: str) -> str:
+    cu = canonical_url(url)
+    if not cu or "news.google.com" in cu:
+        return ""
+    return "u:" + hashlib.sha256(cu.encode("utf-8")).hexdigest()[:14]
+
+
+def tokenize_topic(text: str) -> set[str]:
+    lower = (text or "").lower()
+    lower = lower.translate(str.maketrans("çğıöşü", "cgiosu"))
+    words = re.findall(r"[a-z0-9]{3,}", lower)
+    return {w[:6] for w in words if w not in TOPIC_STOPWORDS}
+
+
+def is_topic_duplicate(title: str, recent_sent: list[dict[str, Any]], now_ts: int) -> bool:
+    """Suppresses repeated headlines on the same breaking story across outlets within 3 hours."""
+    cand_tokens = tokenize_topic(title)
+    if len(cand_tokens) < 2:
+        return False
+    title_low = (title or "").lower()
+    cand_triggers = {t for t in DISTINCT_MARKET_TRIGGERS if t in title_low}
+
+    for rec in recent_sent:
+        ts = int(rec.get("ts") or 0)
+        if now_ts - ts > TOPIC_COOLDOWN_SECONDS:
+            continue
+        prev_tokens = set(rec.get("tokens") or [])
+        if not prev_tokens:
+            continue
+        overlap = cand_tokens & prev_tokens
+        union = cand_tokens | prev_tokens
+        jaccard = len(overlap) / len(union) if union else 0.0
+        if len(overlap) >= 2 and (jaccard >= 0.25 or len(overlap) >= 3):
+            prev_low = str(rec.get("title") or "").lower()
+            prev_triggers = {t for t in DISTINCT_MARKET_TRIGGERS if t in prev_low}
+            new_market_angle = cand_triggers - prev_triggers
+            if not new_market_angle:
+                return True
+    return False
 
 
 def clean_html(text: str) -> str:
@@ -357,7 +482,7 @@ def fetch_all_items(skip_age_check: bool = False) -> list[dict[str, str]]:
     collected.extend(fetch_kap_direct())
 
     now_tr = datetime.now(TR_TZ)
-    max_age = 48 if now_tr.weekday() >= 5 else MAX_NEWS_AGE_HOURS
+    max_age = compute_max_news_age_hours(now_tr)
     stale_dropped = 0
 
     for source_name, feed_url in RSS_FEEDS:
@@ -390,7 +515,7 @@ def fetch_all_items(skip_age_check: bool = False) -> list[dict[str, str]]:
             print(f"[RSS error] {source_name}: {exc}")
 
     if stale_dropped:
-        print(f"Bayat olduğu için elenen eski haber sayısı ({max_age} saat üstü): {stale_dropped}")
+        print(f"Bayat olduğu için elenen eski haber sayısı (son işlem günü penceresi {max_age} saat üstü): {stale_dropped}")
     return collected
 
 
@@ -444,8 +569,8 @@ STANDALONE_TAGS_LINE = re.compile(r"^(?:[$#][A-Za-z0-9_ÇĞİÖŞÜçğıöşü]
 MAX_INBOX_PER_RUN = 5
 
 
-def clean_draft_text(text: str) -> str:
-    """Fixes accidental (%TICKER) typos, strips accidental markdown, em-dashes, and stray bottom tags."""
+def clean_draft_text(text: str, ensure_disclaimer: bool = True) -> str:
+    """Fixes accidental (%TICKER) typos, strips accidental markdown/em-dashes/stray bottom tags, and ensures disclaimer."""
     cleaned = (text or "").strip()
     if not cleaned:
         return ""
@@ -465,7 +590,10 @@ def clean_draft_text(text: str) -> str:
             lines.pop()
             continue
         break
-    return "\n".join(lines).strip()
+    final_text = "\n".join(lines).strip()
+    if ensure_disclaimer and final_text and "yatırım tavsiyesi değildir" not in final_text.lower():
+        final_text = f"{final_text}\n\nYatırım tavsiyesi değildir."
+    return final_text
 
 
 def local_priority_score(item: dict[str, str]) -> int:
@@ -545,7 +673,9 @@ def call_gemini(
     models: list[str],
     manual_request: bool = False,
 ) -> dict[str, Any] | None:
-    now_tr_str = datetime.now(TR_TZ).strftime("%Y-%m-%d %H:%M TR")
+    now_tr = datetime.now(TR_TZ)
+    market_ctx = build_market_status_context(now_tr)
+    now_tr_str = now_tr.strftime("%Y-%m-%d %H:%M TR")
     content_block = item["summary"]
     if body_text:
         content_block = f"{item['summary']}\n\nTam Metin Özeti:\n{body_text}"
@@ -554,19 +684,15 @@ def call_gemini(
     if manual_request:
         extra_note = (
             "\n\nKULLANICI ÖZEL İSTEĞİ: Kullanıcı bu linki veya metni özellikle X Premium gönderisine "
-            "çevirmeni istedi. ASLA kuru bir haber ajansı özeti ya da çeviri metni gibi yazma! "
-            "Haberi okuyup kafasında tartmış gerçek bir insan ve tecrübeli piyasa yorumcusu gibi "
-            "doğal, akıcı konuşma Türkçesiyle anlat. Yabancı finans terimlerini (tröst, DAF vb.) "
-            "günlük Türkçeyle açıkla, varsa basit oran/cep hesabını yap, karşı risk/eksik tarafı "
-            "ekle, okuyucunun aklındaki ilk pratik soruyu cevapla ve sakin 1. tekil piyasa okumanı "
-            "yaz. Gönderinin en altına ASLA tek başına $NVDA veya #BIST100 gibi kod/hashtag satırı "
-            "koyma (gerekiyorsa metnin içinde doğal geçir). Metinde yeterli bilgi varsa önem puanına "
-            "ve eski tarih filtresine takılmadan paylasilsin_mi: true yap ve x_gonderisi alanını "
-            "doldur. Sadece metin tamamen boşsa YETERSIZ_VERI dön."
+            "çevirmeni istedi. ASLA kuru bir haber ajansı özeti gibi yazma; sakin, doğal konuşma Türkçesiyle anlat. "
+            "Kapalı piyasa / hafta sonu kuralına, teyit kuralına, spek hisse kilidine ve yasaklı klişelere sıkı uy. "
+            "Yabancı terimleri günlük Türkçeyle aç, varsa basit oran/cep hesabını yap, karşı risk/eksik tarafı ekle, "
+            "en alta tek başına $NVDA/#BIST100 koyma ve sona 'Yatırım tavsiyesi değildir.' ekle. "
+            "Yalnızca tazelik ve önem puanı filtresi kullanıcı isteği için esnetilir; spek hisse ve teyit kuralı asla esnetilmez."
         )
 
     user_message = (
-        f"Bugünün Tarihi (TR): {now_tr_str}\n"
+        f"Bugünün Tarihi ve Piyasa Durumu: {market_ctx}\n"
         f"<kaynak_veri>\n"
         f"Kaynak Adı: {item['source']}\n"
         f"Kaynak Linki: {item['link']}\n"
@@ -1412,19 +1538,36 @@ def main() -> int:
             tg_token, tg_chat_id, gemini_key, gemini_models, all_items, market_state
         )
 
-    # Deduplicate inside this batch and against seen.json
+    # Deduplicate inside this batch and against seen.json (both title+url and canonical url)
+    now_ts = int(time.time())
+    recent_sent_raw = market_state.get("recent_sent") if isinstance(market_state.get("recent_sent"), list) else []
+    recent_sent: list[dict[str, Any]] = [
+        r for r in recent_sent_raw if isinstance(r, dict) and (now_ts - int(r.get("ts") or 0)) <= 6 * 3600
+    ]
+
     fresh_items: list[tuple[int, str, dict[str, str]]] = []
     batch_hashes: set[str] = set()
+    topic_skipped = 0
     for item in all_items:
         h = item_hash(item["title"], item["link"])
-        if h in batch_hashes:
+        uh = url_hash(item["link"])
+        if h in batch_hashes or (uh and uh in batch_hashes):
             continue
         batch_hashes.add(h)
-        if (not test_mode) and (not dry_run) and (h in seen_set):
+        if uh:
+            batch_hashes.add(uh)
+        if (not test_mode) and (not dry_run) and (h in seen_set or (uh and uh in seen_set)):
             continue
         score = local_priority_score(item)
-        if score >= 0:
-            fresh_items.append((score, h, item))
+        if score < 0:
+            continue
+        if (not test_mode) and (not dry_run) and is_topic_duplicate(item["title"], recent_sent, now_ts):
+            topic_skipped += 1
+            continue
+        fresh_items.append((score, h, item))
+
+    if topic_skipped:
+        print(f"Son 3 saatte benzer konu zaten gönderildiği için atlanan aday sayısı: {topic_skipped}")
 
     fresh_items.sort(key=lambda x: x[0], reverse=True)
     print(f"Yeni ve filtreyi geçen aday sayısı: {len(fresh_items)}")
@@ -1442,6 +1585,7 @@ def main() -> int:
 
     if not fresh_items:
         print("Yeni kayda değer haber yok.")
+        market_state["recent_sent"] = recent_sent[-30:]
         save_state(seen_list, last_update_id, market_state)
         return 0
 
@@ -1453,6 +1597,9 @@ def main() -> int:
     for idx, (local_score, _, item) in enumerate(fresh_items[:max_calls]):
         if alerts_sent >= max_alerts:
             break
+        if (not test_mode) and is_topic_duplicate(item["title"], recent_sent, now_ts):
+            print(f"Atlandı (aynı turda benzer konu zaten gönderildi): {item['title']}")
+            continue
         print(f"Değerlendiriliyor ({idx + 1}/{min(len(fresh_items), max_calls)}): [{local_score}] ({item['source']}) {item['title']}")
         body = fetch_article_text(item["link"])
         result = call_gemini(item, body, gemini_key, gemini_models)
@@ -1465,9 +1612,14 @@ def main() -> int:
         importance = int(result.get("onem_puani") or 0)
         draft = (result.get("x_gonderisi") or "").strip()
         durum = str(result.get("durum", "")).strip()
+        teyit_low = str(result.get("teyit_notu") or "").lower()
         print(f"  -> Sonuç: durum={durum}, puan={importance}, paylaş={should_post}")
 
-        if durum in ("SPEK_RISKLI_HISSE", "ESKI_HABER"):
+        if durum in ("SPEK_RISKLI_HISSE", "ESKI_HABER", "TEYIT_EDILEMEDI"):
+            continue
+        # Hard guard: never publish if model's own verification note says unconfirmed
+        if any(w in teyit_low for w in ("doğrulanmadı", "doğrulanmamış", "teyit edilemedi")):
+            print("  -> Engellendi: Teyit notunda doğrulanmamış iddia tespit edildi.")
             continue
 
         if should_post and importance >= min_score and draft:
@@ -1482,6 +1634,13 @@ def main() -> int:
                 time.sleep(0.5)
                 send_telegram(tg_token, tg_chat_id, draft)
                 alerts_sent += 1
+                recent_sent.append(
+                    {
+                        "ts": int(time.time()),
+                        "title": item["title"][:160],
+                        "tokens": sorted(tokenize_topic(item["title"])),
+                    }
+                )
 
     if test_mode and (alerts_sent + market_alerts) == 0:
         send_telegram(
@@ -1490,6 +1649,7 @@ def main() -> int:
             "Test tamamlandı: Bot kaynakları taradı ancak şu an 5/10 üstü yeni piyasa haberi çıkmadı. Piyasalar açıldığında önemli haberler otomatik düşecek.",
         )
 
+    market_state["recent_sent"] = recent_sent[-30:]
     save_state(seen_list, last_update_id, market_state)
     print(f"Tamamlandı. Telegram'a gönderilen taslak sayısı: {alerts_sent + market_alerts}")
     return 0
